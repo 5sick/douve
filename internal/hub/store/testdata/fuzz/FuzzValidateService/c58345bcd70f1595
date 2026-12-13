@@ -1,0 +1,10 @@
+go test fuzz v1
+string("0")
+string("0.0")
+string("")
+string("0")
+string("/")
+string("redirect")
+string("http://\x00")
+string("")
+string("")

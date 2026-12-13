@@ -1,8 +1,10 @@
 #!/bin/sh
-# Agent에 들어가는 Go 모듈(표준 라이브러리 포함)의 라이선스 고지를 모은다 → 표준 출력
+# Go 바이너리에 들어가는 모듈(표준 라이브러리 포함)의 라이선스 고지를 모은다 → 표준 출력
+#   scripts/agent-licenses.sh [douve-agent|douve-hub]  (기본 douve-agent)
 set -eu
-cd "$(dirname "$0")/../agent"
-echo "Third-party software compiled into douve-agent"
+cd "$(dirname "$0")/.."
+CMD=${1:-douve-agent}
+echo "Third-party software compiled into $CMD"
 echo
 echo "================================================================"
 echo "Go standard library $(go env GOVERSION) — BSD-3-Clause"
@@ -42,7 +44,7 @@ LICENSE
 fi
 echo
 # 실제로 빌드에 쓰이는 모듈만 (테스트 전용 제외)
-for m in $(go list -deps -f '{{with .Module}}{{if not .Main}}{{.Path}}@{{.Version}}{{end}}{{end}}' ./cmd/douve-agent | sort -u); do
+for m in $(go list -deps -f '{{with .Module}}{{if not .Main}}{{.Path}}@{{.Version}}{{end}}{{end}}' ./cmd/$CMD | sort -u); do
     dir=$(go mod download -json "$m" | sed -n 's/.*"Dir": "\(.*\)".*/\1/p')
     lic=$(ls "$dir" | grep -iE '^(LICENSE|LICENCE|COPYING)' | head -1)
     echo "================================================================"
@@ -51,3 +53,10 @@ for m in $(go list -deps -f '{{with .Module}}{{if not .Main}}{{.Path}}@{{.Versio
     cat "$dir/$lic"
     echo
 done
+# Hub에 들어 있는 웹 화면 구성 요소
+if [ "$CMD" = douve-hub ]; then
+    echo "================================================================"
+    echo "Web UI components (embedded)"
+    echo
+    cat web/THIRD_PARTY_LICENSES.md
+fi

@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <script src="/static/i18n-en.js"></script>
 <script src="/static/i18n.js"></script>
+<script src="/static/theme.js"></script>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Douve 계정</title>
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
@@ -15,6 +16,7 @@
 <script src="/static/icons.js" defer></script>
 <script src="/static/qrcode.js" defer></script>
 <script src="/static/app.js" defer></script>
+<script src="/static/view.js" defer></script>
 </head>
 <body data-page="account" data-shell="account">
 <main class="narrow">
@@ -39,6 +41,21 @@
 
   <div class="row"><h2>패스키</h2><button id="add-passkey" class="primary small">패스키 추가</button></div>
   <ul class="list" id="passkeys"></ul>
+
+  <div id="cli-box" hidden>
+    <div class="row"><h2>명령줄 도구</h2></div>
+    <div class="meta">내 컴퓨터의 <code data-no-i18n>douve login</code>으로 연결한 것입니다. 연결만으로는 서버에 들어갈 수 없고, 접속마다 패스키 승인이 필요합니다.</div>
+    <ul class="list" id="cli-tokens"></ul>
+    <details class="more" id="cli-get">
+      <summary>내 컴퓨터에 설치하기</summary>
+      <div class="stack">
+        <div id="cli-files" class="stack"></div>
+        <div class="meta">받은 파일 이름을 douve로 바꿔 실행 경로에 두고(맥·리눅스는 실행 권한도 주고) 터미널에서 실행하세요.</div>
+        <pre data-no-i18n id="cli-usage"></pre>
+        <div class="meta">OpenSSH(ssh)가 있어야 합니다. 이 Hub가 주는 파일은 Hub를 믿는 만큼만 믿을 수 있습니다. 공개 릴리스에서 받아 체크섬을 확인하는 쪽이 더 안전합니다.</div>
+      </div>
+    </details>
+  </div>
 
   <div class="row"><h2>내 기기 (내부 길)</h2><button id="add-device" class="primary small" hidden>기기 추가</button></div>
   <div class="meta" id="devnet-status"></div>
@@ -78,6 +95,9 @@
 
   <div class="row"><h2>로그인된 기기</h2><button id="revoke-others" class="small danger">다른 기기 모두 로그아웃</button></div>
   <ul class="list" id="sessions"></ul>
+
+  <h2>화면</h2>
+  <div id="view-settings"></div>
 
   <p id="msg" class="msg" role="status"></p>
 </main>

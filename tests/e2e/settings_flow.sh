@@ -3,7 +3,7 @@
 # 사용: tests/e2e/settings_flow.sh [douve-hub 경로]
 set -u
 export DOUVE_LANG=ko # CLI 출력 언어 고정 (영어 확인은 따로)
-HUB=${1:-build/hub/douve-hub}
+HUB=${1:-build/douve-hub}
 HP=18860; TP=18861
 BASE="http://localhost:$HP"
 DIR=$(mktemp -d); trap 'kill $(jobs -p) 2>/dev/null; rm -rf "$DIR"' EXIT

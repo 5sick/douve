@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<script src="/static/i18n-en.js"></script>
+<script src="/static/i18n.js"></script>
+<script src="/static/theme.js"></script>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Douve 보안</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="icon" href="/favicon.ico" sizes="32x32">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<link rel="manifest" href="/manifest.webmanifest">
+<meta name="theme-color" content="#0c1424">
+<link rel="stylesheet" href="/static/style.css">
+<script src="/static/icons.js" defer></script>
+<script src="/static/app.js" defer></script>
+<script src="/static/ui.js" defer></script>
+<script src="/static/access.js" defer></script>
+</head>
+<body data-page="access" data-shell="access">
+<main>
+  <header class="top">
+    <div>
+      <h1>출입 기록</h1>
+      <div class="meta">서버에 누가 언제 들어왔는지 (SSH·sudo·계정·중요 파일·새 포트). 알림이 필요한 일은 보안 화면의 이슈로 갑니다.</div>
+    </div>
+  </header>
+
+  <div class="row"><h2>최근 기록</h2>
+    <select id="kind">
+      <option value="">전체</option>
+      <option value="ssh_login">SSH 로그인</option>
+      <option value="ssh_fail">SSH 실패</option>
+      <option value="sudo">sudo</option>
+      <option value="su">su</option>
+      <option value="account">계정 변경</option>
+      <option value="file_changed">파일 변경</option>
+      <option value="port_opened">새 포트</option>
+    </select></div>
+  <ul class="list" id="events"></ul>
+
+  <p id="msg" class="msg" role="status"></p>
+</main>
+</body>
+</html>

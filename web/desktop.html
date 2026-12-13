@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<script src="/static/i18n-en.js"></script>
+<script src="/static/i18n.js"></script>
+<script src="/static/theme.js"></script>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Douve 원격 화면</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="icon" href="/favicon.ico" sizes="32x32">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<link rel="manifest" href="/manifest.webmanifest">
+<meta name="theme-color" content="#0c1424">
+<link rel="stylesheet" href="/static/style.css">
+<script src="/static/app.js" defer></script>
+<script src="/static/novnc.js" defer></script>
+<script src="/static/desktop.js" defer></script>
+</head>
+<body data-page="desktop" class="term-page">
+<header class="term-bar">
+  <a href="/dashboard" class="meta">← 대시보드</a>
+  <strong id="desk-title">원격 화면</strong>
+  <select id="desk-user" hidden></select>
+  <span id="desk-status" class="meta"></span>
+  <span class="spacer"></span>
+  <button id="desk-paste" class="small" hidden title="내 클립보드의 글을 서버 화면의 클립보드로 보냅니다">클립보드 보내기</button>
+  <button id="desk-view" class="small" hidden>보기</button>
+  <button id="desk-full" class="small" hidden>전체 화면</button>
+  <button id="desk-connect" class="small primary" hidden>연결</button>
+  <button id="desk-close" class="small" hidden title="화면만 닫습니다. 서버의 프로그램은 계속 돕니다">닫기</button>
+  <button id="desk-stop" class="small danger" hidden title="서버의 화면 세션과 그 안의 프로그램을 끝냅니다">세션 끝내기</button>
+</header>
+<div id="desk-help" class="desk-help" hidden></div>
+<div id="desk" class="desk-screen"></div>
+<dialog id="desk-view-dialog">
+  <div class="stack">
+    <strong>보기</strong>
+    <label class="check"><input type="checkbox" id="dv-resize"> 서버 화면 크기를 이 창에 맞추기</label>
+    <label class="check"><input type="checkbox" id="dv-scale"> 창보다 크면 줄여서 보기</label>
+    <label class="check"><input type="checkbox" id="dv-clip"> 서버 화면에서 복사한 글을 내 클립보드로</label>
+    <p class="meta">이 브라우저에만 저장됩니다.</p>
+    <div class="row end"><button type="button" class="primary small" id="dv-close">닫기</button></div>
+  </div>
+</dialog>
+<p id="msg" class="msg" role="status"></p>
+</body>
+</html>

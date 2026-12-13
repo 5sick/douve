@@ -25,9 +25,10 @@ every server it manages. Plan your trust accordingly.
   the edge asks the Hub per app (`/auth/verify?service=<id>`). An operator can still do anything a
   root shell on their servers allows, so grant the terminal like you would grant SSH.
 - **No external audit yet.** WebAuthn verification, CBOR/COSE parsing and the session layer are
-  implemented in this repository (C++), with unit tests and end-to-end tests using a real
-  browser's virtual authenticator, and are fuzzed (libFuzzer with ASan/UBSan on the Hub, Go native
-  fuzzing on the Agent; see `scripts/fuzz.sh`), but they have not been audited by a third party.
+  implemented in this repository (Go, `internal/webauthn` — the Hub and the Agent's terminal check
+  share the same code), with unit tests and end-to-end tests using a real browser's virtual
+  authenticator, and are fuzzed (Go native fuzzing; see `scripts/fuzz.sh`), but they have not been
+  audited by a third party.
 
 ## Design
 
@@ -91,12 +92,20 @@ every server it manages. Plan your trust accordingly.
   `/etc/douve-agent/trusted-keys` for your own builds — when the signed version matches the offered
   one and is not older than the running agent, and when the downloaded file matches the signed
   checksum. A compromised Hub can't push unsigned code or roll agents back to an old release.
+  Instead of a release key, a build can be approved by an admin's passkey: one touch signs the
+  version, the checksum list and the list of servers, and each agent checks that signature against
+  its own trust list and that it is on the list. A compromised Hub can't change the list or the
+  files, but the approval screen comes from the Hub, so it can show one build and ask the passkey to
+  approve another; one touch then covers every server on the list. Approvals are valid for 24 hours.
 - `douve-agent expose` (publishing from a server) is limited to that server's own ports and names
   under the base domain, can be turned off, and is alerted and audited.
 
 **Web terminal**
 - Opens a shell as an existing sudo-capable user on the server (via `systemd-run`, also under
-  SELinux). Screen output is recorded (20 MB cap per session); recordings can be deleted in the UI.
+  SELinux). Screen output is recorded (20 MB cap per session, kept 30 days). Admins see every
+  recording; an operator sees only the ones they opened, on servers they can still access. Playing
+  one needs a recent passkey check and is audited (`recording_viewed`); only admins can delete
+  recordings, so an operator can't remove the record of their own session.
 - **The server checks the passkey itself.** Every time a terminal is opened, the browser signs
   `douve-terminal-open:v1 · server id · account · time · one-time value` with the user's passkey
   (a WebAuthn assertion whose challenge is the SHA-256 of that statement). The Hub verifies it and
@@ -104,6 +113,13 @@ every server it manages. Plan your trust accordingly.
   rpId hash, user verification flag, signature, that the key may open terminals on *this* server,
   the time (±2 minutes) and that the one-time value was not used before — and only then starts
   the shell. A signature for one server or account doesn't open another.
+- **Resuming after a dropped connection.** If the browser's connection drops without the user
+  closing the terminal (laptop sleep, Wi-Fi), the shell stays for 10 minutes. The same tab can
+  reattach without a passkey using a resume token it received when the terminal opened (kept in
+  that tab's session storage; the Hub stores only its SHA-256), and only from the **same sign-in
+  session** — a stolen session cookie alone, another device or another sign-in can't. The Hub can
+  already type into sessions it relays (see the threat model), so this gives it nothing new.
+  Reattaching is audited (`terminal_resumed`).
 - **Files** (upload/download from the terminal page, up to 100 MB) use the same protection: each
   transfer is signed as `file-put:<account>:<size>:<sha256>:<path>` or `file-get:<account>:<path>`
   and verified by the agent. Files are read and written as that account (`systemd-run --uid`), so
@@ -161,6 +177,33 @@ every server it manages. Plan your trust accordingly.
   "also send the audit log" receives signed batches (`{"type":"audit","prev_hash":…,"records":[…]}`,
   `X-Douve-Signature`) in order, from the first record, and can verify the chain itself.
 
+**Apps and the secret vault**
+- Goal: keep passwords and API keys out of compose files, `.env`, Git, notes and backups. A running
+  container holds the plain value, so this does **not** protect against root on that server.
+- Each server has a vault key (X25519, `/var/lib/douve-agent/vault.key`, mode 600). The Hub stores
+  only values encrypted to that key: `0x01 ‖ ephemeral public key ‖ nonce ‖ AES-256-GCM`, key =
+  HKDF-SHA256(X25519 shared secret, salt = both public keys, info `douve-vault:v1`), AAD =
+  `douve-secret:v1`, server id, name — so a ciphertext moved to another server or name doesn't
+  decrypt. The database and backups hold no plaintext, and a compromised Hub can't read stored
+  values.
+- Scanning: the agent finds compose projects from container labels, reads each service's final
+  environment with `docker compose config`, and reports values that look secret (by name or shape)
+  with a masked preview only (short values: length only), plus other files still holding the same
+  plaintext (e.g. `.bak` copies).
+- Moving a value into the vault, deploying, and viewing a value need a passkey signature over
+  `douve-server-action:v1` that the agent verifies, like checkup fixes: `app-import:<app>`,
+  `app-deploy:<app>`, `secret-reveal:<name>:<hash of the browser's ephemeral key>`. File writes and
+  `docker compose` run as root outside the agent sandbox (`systemd-run` → `douve-agent app`).
+  Moving rewrites the value to `douve:<name>` — or, for a password inside a URL
+  (`scheme://user:password@…`), just that part to `{{douve:<name>}}`, reusing the name of another
+  variable with the same value — keeping mode and owner, then re-reads the config to
+  check, and reverts on mismatch. Deploying writes a compose override to `/run/douve-agent/apps`
+  (memory, mode 700), runs `docker compose up -d` and deletes it; the values do end up in the
+  container config (`docker inspect`). Viewing re-encrypts the value to a key the browser just made;
+  the Hub never sees it and returns it once.
+- Values entered in the web UI are encrypted in the browser (WebCrypto) to the server's vault key
+  and need a recent passkey check.
+
 **Data at rest**
 - One SQLite database. It contains agent public keys, hashed session tokens, alert credentials
   (Telegram bot token, Google client secret) and the audit log. Backups (`douve-hub backup` and the
@@ -176,21 +219,26 @@ What each kind of attacker can and can't do, assuming the rest of the system wor
 | Anyone on the internet | Reach the entry on 80/443, public apps, the sign-in page (rate-limited) | Sign in without an allowed account's passkey or Google login; reach protected apps; reach agents (no inbound ports) |
 | Stolen session cookie | Until the session is revoked or expires: see what that person's role can see; within 5 minutes of the person's last passkey check also change settings and services | Open a terminal (needs a fresh passkey signature the server verifies); pass a new passkey check |
 | Operator / app user | Their granted servers and apps; an operator has root on their servers through the terminal | Other servers, settings, users; publish other servers' or the Hub's ports |
-| **Root on the Hub server** (or write access to its database) | Change routes and expose or redirect apps — through the agent tunnel this includes ports that listen only on 127.0.0.1 of a managed server; act as any user towards apps behind the entry's login check; read alert credentials, the Google client secret and recordings; see terminal sessions it relays **and inject keystrokes into a session a user opened**; serve a modified web UI, so the next passkey touch of a signed-in admin may sign something else than shown (one touch = one signed statement); rewrite the audit log (detected only by the copy sent to a webhook) | Open a terminal without a person touching their passkey for it; add its own key to the servers' trust lists without an admin's passkey signature; install unsigned agent code or roll agents back |
+| **Root on the Hub server** (or write access to its database) | Swap vault values so the next deploy (approved by a person) uses a value of its choosing; change routes and expose or redirect apps — through the agent tunnel this includes ports that listen only on 127.0.0.1 of a managed server; act as any user towards apps behind the entry's login check; read alert credentials, the Google client secret and recordings; see terminal sessions it relays **and inject keystrokes into a session a user opened**; serve a modified web UI, so the next passkey touch of a signed-in admin may sign something else than shown (one touch = one signed statement); rewrite the audit log (detected only by the copy sent to a webhook) | Read the secrets stored in the vault; open a terminal, deploy or view a value without a person touching their passkey for it; add its own key to the servers' trust lists without an admin's passkey signature; install unsigned agent code or roll agents back; read backup copies, or restore a different copy or more than a person signed for (the server checks the copy's mark and SHA-256) |
 | Stolen or lost device (phone/PC with its WireGuard config) | Open the internal services that person may open, until the device is deleted in Douve | Reach the servers' network; anything beyond that person's permissions |
 | Root on one managed server | Everything on that server; send false metrics and security events for it; if it is the entry: see the plain traffic of every app and the session cookies passing through it | Open terminals on other servers (signatures are bound to a server id); impersonate other servers to the Hub |
-| A copy of a backup | Read everything in the database: alert credentials, the Google client secret, agent *public* keys, session token hashes | Sign in or act as an agent (no private keys or plain session tokens inside) |
+| A copy of a backup | Read everything in the database: alert credentials, the Google client secret, agent *public* keys, session token hashes | Sign in or act as an agent (no private keys or plain session tokens inside); read vault secrets (ciphertext only) |
 
 Known limits:
 - The web UI is served by the Hub. A compromised Hub can therefore show one thing and ask the
   passkey to sign another; the protection above means it needs a person to touch their passkey,
-  and each touch yields one statement bound to one server. A client that doesn't load code from the
-  Hub (such as a future `douve ssh`) closes this gap.
+  and each touch yields one statement bound to one server. Only a client that signs without loading
+  code from the Hub would close this gap. The planned `douve ssh` approves in the browser, so it
+  does not close it (docs/douve-ssh.md).
 - Terminal traffic is not end-to-end encrypted between browser and server; the Hub relays it.
 - The first trust list an agent accepts is trust-on-first-use, like joining itself.
 - Internal service names get public certificates, so they appear in Certificate Transparency logs
   (the names, not the content).
 - Passkey verification (WebAuthn, CBOR/COSE) is our own code: tested and fuzzed, not audited.
+- The vault protects the confidentiality of stored values, not their integrity: anyone can encrypt
+  to a server's public key, so the Hub decides which ciphertext a deploy uses. Reinstalling an agent
+  creates a new vault key; values encrypted to the old one can't be decrypted and must be entered
+  again.
 
 ## Verifying releases
 

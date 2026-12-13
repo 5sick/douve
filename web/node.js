@@ -1,0 +1,487 @@
+'use strict';
+// 서버 상세 화면 (/node?id=): 상태·그래프·인벤토리·터미널 기록, 연결 진단, 서버 작업.
+
+const css = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+
+// 기간별 가로축: 보여줄 길이, 눈금 간격, 이보다 긴 빈틈은 선을 끊는다 (초)
+const RANGES = {
+  live: { span: 1800, step: 300, gap: 45 },
+  '6h': { span: 6 * 3600, step: 3600, gap: 600 },
+  '24h': { span: 86400, step: 4 * 3600, gap: 1200 },
+  '7d': { span: 7 * 86400, step: 86400, gap: 7200 },
+  '30d': { span: 30 * 86400, step: 5 * 86400, gap: 6 * 3600 },
+};
+
+// 눈금 위치: 지역 시간 기준으로 step 경계에 맞춘다 (5분·1시간·4시간·자정)
+function timeTicks(t0, t1, step) {
+  const d = new Date(t0 * 1000);
+  d.setSeconds(0, 0);
+  if (step < 3600) {
+    const m = step / 60;
+    d.setMinutes(Math.ceil(d.getMinutes() / m) * m);
+  } else if (step < 86400) {
+    const hh = step / 3600;
+    d.setMinutes(0);
+    d.setHours(Math.ceil(d.getHours() / hh) * hh);
+  } else {
+    d.setHours(24, 0, 0, 0); // 다음 자정
+  }
+  const out = [];
+  for (let t = d.getTime() / 1000; t <= t1; t += step) out.push(t);
+  return out;
+}
+
+// 의존성 없는 선 그래프. series = [{ values: [[ts, v], ...], color }]
+function drawChart(canvas, series, { max = null, format = (v) => v.toFixed(0), range = 'live', now = Date.now() / 1000 } = {}) {
+  const R = RANGES[range] || RANGES.live;
+  const dpr = window.devicePixelRatio || 1;
+  const w = canvas.clientWidth;
+  const h = canvas.clientHeight;
+  canvas.width = w * dpr;
+  canvas.height = h * dpr;
+  const g = canvas.getContext('2d');
+  g.scale(dpr, dpr);
+  g.clearRect(0, 0, w, h);
+  const t1 = now;
+  const t0 = now - R.span;
+  const padB = 16;
+  const all = series.flatMap((s) => s.values).filter((p) => p[0] >= t0);
+  const top = max ?? Math.max(1, ...all.map((p) => p[1])) * 1.15;
+  const x = (t) => ((t - t0) / (t1 - t0)) * (w - 2) + 1;
+  const padT = 16; // 맨 위 눈금 라벨 자리
+  const y = (v) => h - padB - (Math.min(v, top) / top) * (h - padB - padT);
+  g.font = '11px system-ui, sans-serif';
+  // 가로 격자 + 세로축 값
+  g.lineWidth = 1;
+  for (const f of [0, 0.5, 1]) {
+    g.strokeStyle = css('--line');
+    g.beginPath();
+    g.moveTo(0, Math.round(y(top * f)) + 0.5);
+    g.lineTo(w, Math.round(y(top * f)) + 0.5);
+    g.stroke();
+    if (f > 0) {
+      g.fillStyle = css('--muted');
+      g.fillText(format(top * f), 2, y(top * f) - 3);
+    }
+  }
+  // 시간 눈금
+  const two = (n) => String(n).padStart(2, '0');
+  const fmtT = (t) => {
+    const d = new Date(t * 1000);
+    return R.step >= 86400 ? `${d.getMonth() + 1}/${d.getDate()}` : `${two(d.getHours())}:${two(d.getMinutes())}`;
+  };
+  g.fillStyle = css('--muted');
+  for (const t of timeTicks(t0, t1, R.step)) {
+    const px = x(t);
+    g.strokeStyle = css('--line');
+    g.beginPath();
+    g.moveTo(Math.round(px) + 0.5, h - padB);
+    g.lineTo(Math.round(px) + 0.5, h - padB + 3);
+    g.stroke();
+    const label = fmtT(t);
+    const lw = g.measureText(label).width;
+    if (px - lw / 2 > 0 && px + lw / 2 < w) g.fillText(label, px - lw / 2, h - 3);
+  }
+  if (all.length < 2) {
+    g.fillStyle = css('--muted');
+    g.fillText(window.t(range === 'live' ? '데이터 수집 중…' : '이 기간의 기록이 없습니다'), w / 2 - 50, h / 2);
+    return;
+  }
+  // 선 (빈틈이 길면 끊음)
+  for (const s of series) {
+    g.strokeStyle = s.color;
+    g.lineWidth = 1.6;
+    g.lineJoin = 'round';
+    g.beginPath();
+    let prev = null;
+    for (const [t, v] of s.values) {
+      if (t < t0) continue;
+      if (prev === null || t - prev > R.gap) g.moveTo(x(t), y(v));
+      else g.lineTo(x(t), y(v));
+      prev = t;
+    }
+    g.stroke();
+  }
+}
+
+const state = { id: null, range: 'live', node: null };
+
+function seriesFromRecent(recent) {
+  return {
+    cpu: recent.map((s) => [s.ts, s.cpu]),
+    mem: recent.map((s) => [s.ts, pct(s.mem.used, s.mem.total)]),
+    rx: recent.map((s) => [s.ts, s.net.rx]),
+    tx: recent.map((s) => [s.ts, s.net.tx]),
+    disk: recent.filter((s) => s.disks[0]).map((s) => [s.ts, pct(s.disks[0].used, s.disks[0].total)]),
+  };
+}
+
+function seriesFromRows(rows) {
+  // columns: ts, cpu, mem_used, mem_total, disk_used, disk_total, net_rx, net_tx, load1
+  return {
+    cpu: rows.map((r) => [r[0], r[1]]),
+    mem: rows.map((r) => [r[0], pct(r[2], r[3])]),
+    rx: rows.map((r) => [r[0], r[6]]),
+    tx: rows.map((r) => [r[0], r[7]]),
+    disk: rows.map((r) => [r[0], pct(r[4], r[5])]),
+  };
+}
+
+function drawAll(sr) {
+  const accent = css('--accent');
+  const ok = css('--ok');
+  const now = state.node?.now ?? Date.now() / 1000; // 서버 시각 기준 (브라우저 시계 오차 무시)
+  const p = { max: 100, format: (v) => `${v.toFixed(0)}%`, range: state.range, now };
+  drawChart($('c-cpu'), [{ values: sr.cpu, color: accent }], p);
+  drawChart($('c-mem'), [{ values: sr.mem, color: accent }], p);
+  drawChart($('c-disk'), [{ values: sr.disk, color: accent }], p);
+  drawChart($('c-net'), [{ values: sr.rx, color: accent }, { values: sr.tx, color: ok }], { format: fmtRate, range: state.range, now });
+}
+
+// 클라우드 방화벽 안내 (공유기가 아니라 클라우드 쪽에서 막는다)
+const CLOUD_GUIDE = {
+  oci: ['Oracle Cloud', 'OCI 콘솔 → 네트워킹 → 가상 클라우드 네트워크 → 서브넷의 보안 목록 → 수신 규칙 추가: 소스 0.0.0.0/0, TCP 80과 443.'],
+  aws: ['AWS', 'EC2 콘솔 → 인스턴스 → 보안 → 보안 그룹 → 인바운드 규칙 편집: HTTP(80)·HTTPS(443), 소스 0.0.0.0/0.'],
+  gcp: ['Google Cloud', 'VPC 네트워크 → 방화벽 → 방화벽 규칙 만들기: 수신, 이 VM, tcp:80,443, 소스 0.0.0.0/0 (또는 VM 수정에서 HTTP·HTTPS 트래픽 허용).'],
+  azure: ['Azure', '가상 머신 → 네트워킹 → 인바운드 포트 규칙 추가: 80, 443.'],
+  hetzner: ['Hetzner', 'Cloud 콘솔 → 방화벽(쓰는 경우) → 인바운드 규칙: TCP 80, 443.'],
+  digitalocean: ['DigitalOcean', 'Networking → Firewalls(쓰는 경우) → Inbound Rules: HTTP, HTTPS.'],
+  vultr: ['Vultr', 'Network → Firewall(쓰는 경우) → TCP 80, 443 허용.'],
+  linode: ['Linode/Akamai', 'Cloud Firewalls(쓰는 경우) → Inbound: TCP 80, 443 허용.'],
+  scaleway: ['Scaleway', 'Security Groups → Inbound: TCP 80, 443 허용.'],
+};
+
+function isPublicIp(ip) {
+  const m = /^(\d+)\.(\d+)\.\d+\.\d+$/.exec(ip || '');
+  if (!m) return false;
+  const [a, b] = [Number(m[1]), Number(m[2])];
+  return !(a === 10 || a === 127 || (a === 172 && b >= 16 && b < 32) || (a === 192 && b === 168) || (a === 100 && b >= 64 && b < 128) || (a === 169 && b === 254));
+}
+
+function renderReach(n) {
+  $('reach-box').hidden = !n.edge;
+  if (!n.edge) return;
+  const box = $('reach');
+  const cloud = (n.inventory?.system || {}).cloud;
+  const items = [];
+  if (cloud && CLOUD_GUIDE[cloud]) {
+    const [name, how] = CLOUD_GUIDE[cloud];
+    items.push(el('div', {}, [el('strong', { text: `클라우드 서버 (${name})` })]),
+      el('div', { class: 'meta', text: `공유기 대신 클라우드 방화벽이 막습니다. ${how} 서버 안의 방화벽(ufw·firewalld)도 확인하세요.` }));
+    box.replaceChildren(...items);
+    return;
+  }
+  // 공유기 포트 자동 열기는 "켜는 기능"에서 켰을 때만 (기본 끔). 꺼져 있으면 직접 여는 법만 안내.
+  if (!state.features?.port_forward) {
+    items.push(el('div', {}, [el('strong', { text: '집이나 사무실 공유기 뒤라면' })]),
+      el('div', { class: 'meta', text: '공유기 관리 화면(보통 192.168.0.1 또는 192.168.1.1)의 포트포워딩 메뉴에서 TCP 80·443을 이 서버로 연결하세요. 공유기가 UPnP를 지원하면 설정 → 켜는 기능에서 자동 열기를 켤 수 있습니다.' }));
+    box.replaceChildren(...items);
+    return;
+  }
+  const toggle = el('input', { type: 'checkbox', id: 'pf-on' });
+  toggle.checked = !!n.port_forward;
+  toggle.addEventListener('change', async () => {
+    try {
+      await withReauth(() => api('/api/nodes/portforward', { id: n.id, on: toggle.checked }));
+      show(toggle.checked ? '공유기에 80·443을 요청했습니다. 잠시 후 결과가 보입니다.' : '공유기 포트 자동 열기를 껐습니다 (연 포트를 닫습니다).', 'ok');
+      setTimeout(() => refresh().catch(() => {}), 4000);
+    } catch (e) { toggle.checked = !toggle.checked; show(e.message); }
+  });
+  items.push(el('label', { class: 'check' }, [toggle, ' 공유기에서 80·443 자동 열기 (UPnP/NAT-PMP)']),
+    el('div', { class: 'meta', text: '집 공유기 뒤에 있는 서버라면 공유기에 포트포워딩을 요청합니다. 공유기 설정에서 UPnP가 켜져 있어야 합니다.' }));
+  const pm = n.portmap;
+  if (n.port_forward && pm) {
+    if (!pm.gateway) {
+      items.push(el('div', { class: 'banner' }, [el('strong', { text: '공유기가 자동 열기를 지원하지 않습니다.' }),
+        el('div', { class: 'meta', text: '공유기 관리 화면(보통 192.168.0.1 또는 192.168.1.1)의 포트포워딩 메뉴에서 TCP 80·443을 이 서버로 직접 연결하세요. ipTIME: 고급 설정 → NAT/라우터 관리 → 포트포워드 설정.' })]));
+    } else {
+      items.push(el('div', { class: 'meta', text: `공유기 ${pm.gateway === 'upnp' ? 'UPnP' : 'NAT-PMP'} · 외부 주소 ${pm.external_ip || '알 수 없음'} · ${fmtTime(pm.checked_at)} 확인` }));
+      for (const m of pm.mappings || []) {
+        items.push(el('div', {}, [el('span', { class: `dot ${m.ok ? 'on' : 'off'}` }), ` ${m.proto.toUpperCase()} ${m.port} `,
+          el('span', { class: 'meta', text: m.ok ? '열림' : (m.error || '실패') })]));
+      }
+      const doubleNat = pm.external_ip && isPublicIp(n.last_ip) && n.last_ip !== pm.external_ip;
+      if (pm.cgnat || doubleNat) {
+        items.push(el('div', { class: 'banner' }, [el('strong', { text: '통신사 NAT(CGNAT) 또는 이중 공유기 뒤에 있습니다.' }),
+          el('div', { class: 'meta', text: '공유기에 포트를 열어도 인터넷에서 닿지 않습니다. 앞쪽 공유기도 함께 설정하거나, Tailscale 모드 또는 공인 IP가 있는 서버(클라우드 VM)를 입구로 쓰세요.' })]));
+      }
+    }
+  }
+  box.replaceChildren(...items);
+}
+
+function renderNode(n) {
+  state.node = n;
+  document.title = `Douve · ${n.name}`;
+  $('name').textContent = n.name;
+  $('status-dot').className = `dot ${n.connected ? 'on' : 'off'}`;
+  $('subtitle').textContent = [n.hostname, statusText(n, n.now)].filter(Boolean).join(' · ');
+  $('edge').textContent = n.edge ? '입구 해제' : '입구로 지정';
+  const termUsers = (n.inventory && n.inventory.terminal_users) || [];
+  $('open-term').href = `/terminal?node=${n.id}`;
+  $('open-term').hidden = !n.connected || termUsers.length === 0 || state.features?.terminal === false;
+  $('open-desk').href = `/desktop?node=${n.id}`;
+  $('open-desk').hidden = !n.connected || termUsers.length === 0 || !state.features?.desktop;
+  renderAlerts([n]);
+  renderReach(n);
+
+  const s = n.latest;
+  $('v-cpu').textContent = s ? `${s.cpu.toFixed(0)}%` : '';
+  $('v-mem').textContent = s ? `${fmtBytes(s.mem.used)} / ${fmtBytes(s.mem.total)}` : '';
+  $('v-net').textContent = s ? `↓ ${fmtRate(s.net.rx)} ↑ ${fmtRate(s.net.tx)}` : '';
+  $('v-disk').textContent = s && s.disks[0] ? `${fmtBytes(s.disks[0].used)} / ${fmtBytes(s.disks[0].total)}` : '';
+  if (state.range === 'live') drawAll(seriesFromRecent(n.recent));
+  else if (Date.now() - lastRangeFetch > 60000) loadRange().catch(() => {});
+
+  const inv = n.inventory || {};
+  const sys = inv.system || {};
+  const kv = [
+    ['OS', sys.os], ['커널', sys.kernel], ['CPU', sys.cpus ? `${sys.cpus}코어 (${sys.arch})` : ''],
+    ['가동 시간', s ? fmtUptime(s.uptime) : ''], ['load', s ? s.load.map((v) => v.toFixed(2)).join(' / ') : ''],
+    ['스왑', s && s.swap.total ? `${fmtBytes(s.swap.used)} / ${fmtBytes(s.swap.total)}` : '없음'],
+    ['메시 주소', n.mesh_address], ['역할', n.edge ? '입구(edge) — 공개 HTTPS 처리' : ''],
+    ['Agent', n.agent_version],
+    // Agent 자신의 자원 (누수 감시: 기준을 넘으면 알림)
+    ['Agent 자원', s && s.agent ? [`${fmtBytes(s.agent.rss)}${s.agent.swap ? ` (스왑 ${fmtBytes(s.agent.swap)})` : ''}`,
+      `열린 파일 ${s.agent.fds}`, `고루틴 ${s.agent.goroutines}`,
+      ...(s.agent.edge_conns ? [`입구 연결 ${s.agent.edge_conns}`] : [])].join(' · ') : ''],
+    ['접속 IP', n.last_ip], ['등록일', fmtTime(n.created_at)],
+  ];
+  $('system').replaceChildren(...kv.filter(([, v]) => v).flatMap(([k, v]) => [el('dt', { text: k }), el('dd', { text: v })]));
+
+  listOrNone('disks', s ? s.disks : [], (d) => el('li', {}, [bar(d.mount, pct(d.used, d.total), `${fmtBytes(d.used)} / ${fmtBytes(d.total)}`)]), '정보 없음');
+  listOrNone('units', inv.failed_units || [], (u) => el('li', { text: u }), '없음 ✓');
+  const users = sys.podman_users || [];
+  const engines = (sys.docker ? 1 : 0) + (sys.podman ? 1 : 0) + users.length;
+  // 엔진 표시: 여러 엔진이 섞였거나 podman이면 (계정 podman은 "podman · 계정")
+  const engineTag = (c) => (c.owner ? `podman · ${c.owner}` : c.engine || 'docker');
+  listOrNone('containers', inv.containers || [], (c) => el('li', {}, [
+    el('div', { class: 'li-row' }, [el('strong', { text: c.name }), el('span', {}, [
+      ...(engines > 1 || c.engine === 'podman' ? [el('span', { class: 'tag', 'data-no-i18n': '', text: engineTag(c) }), ' '] : []),
+      el('span', { class: 'tag', text: c.health || c.state })])]),
+    el('div', { class: 'meta', text: `${c.image} · ${c.status}${c.ports && c.ports.length ? ` · 포트 ${c.ports.join(', ')}` : ''}` }),
+  ]), engines ? '컨테이너 없음' : sys.podman_no_socket
+    ? 'Podman API 소켓이 꺼져 있어 컨테이너를 볼 수 없습니다: sudo systemctl enable --now podman.socket'
+    : 'Docker·Podman 없음');
+  // 컨테이너 저장소는 있는데 API 소켓이 꺼진 계정: 켜는 명령 (root가 그 계정의 systemd에)
+  const off = sys.podman_users_no_socket || [];
+  $('containers-hint').hidden = !off.length;
+  $('containers-hint').replaceChildren(...(off.length ? [
+    el('div', { text: `${window.t('Podman 소켓이 꺼져 있어 컨테이너를 볼 수 없는 계정')}: ${off.join(', ')}` }),
+    el('pre', { 'data-no-i18n': '', text: off.map((u) => `sudo loginctl enable-linger ${u}\nsudo systemctl --machine=${u}@ --user enable --now podman.socket`).join('\n') }),
+  ] : []));
+  listOrNone('wg', inv.wireguard || [], (p) => el('li', {}, [
+    el('div', { class: 'li-row' }, [el('strong', { text: p.allowed_ips }), el('span', { class: 'meta', text: p.last_handshake ? `핸드셰이크 ${fmtAgo(n.now - p.last_handshake)}` : '핸드셰이크 없음' })]),
+    el('div', { class: 'meta', text: `${p.interface} · ${p.endpoint || '엔드포인트 없음'} · ↓${fmtBytes(p.rx)} ↑${fmtBytes(p.tx)}` }),
+  ]), 'WireGuard 없음');
+  listOrNone('ports', inv.ports || [], (p) => el('li', { class: 'li-row' }, [
+    el('span', { text: `${p.address.includes(':') ? `[${p.address}]` : p.address}:${p.port}` }), el('span', { class: 'meta', text: p.process || '' }),
+  ]), '정보 없음');
+}
+
+async function loadRecordings() {
+  const { recordings, can_delete: canDelete } = await api('/api/terminal/recordings');
+  // 이 서버의 녹화 (정보 파일이 없는 예전 녹화는 파일 이름의 서버 이름으로)
+  const mine = recordings.filter((r) => (r.node_id ? r.node_id === state.id : r.node === state.node?.name));
+  if ($('recordings-all')) $('recordings-all').href = `/recordings?node=${state.id}`;
+  const fmt = (r) => `${r.date.slice(0, 4)}-${r.date.slice(4, 6)}-${r.date.slice(6)} ${r.time.slice(0, 2)}:${r.time.slice(2, 4)} UTC`;
+  const del = async (names, what) => {
+    if (!confirm(`${what}을(를) 지울까요? 되돌릴 수 없습니다.`)) return;
+    try {
+      const r = await withReauth(() => api('/api/terminal/recordings/delete', { names }));
+      show(`녹화 ${r.removed}개를 지웠습니다.`, 'ok');
+      await loadRecordings();
+    } catch (e) { show(e.message); }
+  };
+  listOrNone('recordings', mine.slice(0, 20), (r) => {
+    const right = [el('span', { class: 'meta', 'data-no-i18n': '', text: [r.email, fmtBytes(r.size)].filter(Boolean).join(' · ') })];
+    if (canDelete) {
+      const b = el('button', { class: 'small danger', text: '삭제' });
+      b.addEventListener('click', () => del([r.name], '이 녹화'));
+      right.push(b);
+    }
+    return el('li', { class: 'li-row' }, [
+      el('a', { href: `/terminal?replay=${encodeURIComponent(r.name)}`, target: '_blank', rel: 'noopener', text: `${fmt(r)} · ${r.account || r.user}` }),
+      el('span', { class: 'row' }, right),
+    ]);
+  }, '기록 없음');
+  const all = $('recordings-clear');
+  if (all) {
+    all.hidden = !canDelete || mine.length === 0;
+    all.onclick = () => del(mine.map((r) => r.name), `이 서버의 녹화 ${mine.length}개 모두`);
+  }
+}
+
+let lastRangeFetch = 0;
+async function loadRange() {
+  lastRangeFetch = Date.now();
+  if (state.range === 'live') {
+    if (state.node) drawAll(seriesFromRecent(state.node.recent));
+    return;
+  }
+  const { rows } = await api(`/api/nodes/${state.id}/metrics?range=${state.range}`);
+  drawAll(seriesFromRows(rows));
+}
+
+// ---------- 연결 진단 ----------
+// Agent가 모은 사실(STUN·공유기)과 외부 접속 검증 결과를 사람이 읽는 말로.
+
+function ipv4(s) { const m = /^(\d+)\.(\d+)\.(\d+)\.(\d+)$/.exec(s || ''); return m ? m.slice(1).map(Number) : null; }
+function isCGNATip(s) { const p = ipv4(s); return !!p && p[0] === 100 && p[1] >= 64 && p[1] < 128; }
+function isPrivateIp(s) {
+  const p = ipv4(s);
+  return !!p && (p[0] === 10 || (p[0] === 172 && p[1] >= 16 && p[1] < 32) || (p[0] === 192 && p[1] === 168));
+}
+
+function diagnose(d) {
+  const rep = d.report;
+  const out = { lines: [], level: 'ok' };
+  const bump = (lv) => { const order = { ok: 0, info: 1, warn: 2, fail: 3 }; if (order[lv] > order[out.level]) out.level = lv; };
+  if (!rep) {
+    out.where = '아직 진단 결과가 없습니다 (서버가 접속하고 1분쯤 뒤에 나옵니다).';
+  } else {
+    const st = rep.stun || {}, rt = rep.router || {};
+    const pub = st.public_ip, ext = rt.external_ip;
+    const gw = rt.kind === 'upnp' ? 'UPnP' : rt.kind === 'natpmp' ? 'NAT-PMP' : '';
+    if (d.cloud) out.where = `클라우드 서버라 공인 IP(${pub || d.last_ip || '?'})가 있습니다. 밖에서 들어오는 걸 막는 건 클라우드 방화벽(보안 목록)입니다.`;
+    else if (st.nat === 'none') out.where = `서버에 공인 IP(${pub})가 바로 있습니다.`;
+    else if (ext && isCGNATip(ext)) { out.where = '통신사 NAT(CGNAT) 뒤에 있습니다. 통신사가 공인 IP를 여러 집과 나눠 써서, 공유기 설정으로는 밖에서 직접 들어올 수 없습니다.'; bump('info'); }
+    else if (ext && isPrivateIp(ext)) { out.where = `공유기가 두 단계입니다 (공유기의 바깥 주소 ${ext}도 사설 주소). 앞쪽 장비(모뎀·다른 공유기)에도 포트를 열어야 밖에서 직접 들어옵니다.`; bump('info'); }
+    else if (ext && pub && ext !== pub) { out.where = `공유기 바깥에 NAT가 하나 더 있습니다 (공유기 외부 주소 ${ext}, 실제 공인 주소 ${pub}).`; bump('info'); }
+    else if (ext) out.where = `공유기 하나 뒤에 있습니다 (공인 IP ${pub || ext}). 공유기가 자동 포트 열기(${gw})를 지원합니다.`;
+    else if (!st.ok) { out.where = '인터넷 쪽 주소를 알아내지 못했습니다 (서버에서 UDP가 막혀 있을 수 있습니다).'; bump('info'); }
+    else out.where = `공유기(또는 사설망) 뒤에 있습니다 (공인 IP ${pub}). 공유기가 자동 포트 열기를 지원하지 않거나 꺼져 있습니다.`;
+    if (st.nat === 'symmetric') out.lines.push(['info', '대칭 NAT: 목적지마다 바깥 포트가 달라 기기끼리 직접(P2P) 연결이 어렵습니다. 터널은 문제없습니다.']);
+  }
+  out.path = {
+    edge: '이 서버가 입구입니다 — 인터넷에서 80·443으로 들어옵니다.',
+    tunnel: 'Douve는 이 서버의 앱에 터널로 연결합니다 — 공유기 설정 없이 동작합니다.',
+    direct: 'Douve 입구가 이 서버에 직접(사설망·공인 IP) 연결합니다.',
+    none: '입구 서버가 없습니다. 앱을 밖에 공개하려면 공인 IP가 있는 서버를 입구로 정하세요.',
+  }[d.path];
+  const v = d.verify;
+  if (!v || !v.at) out.test = '밖에서 접속 시험: 아직 안 함';
+  else if (!v.tested) {
+    out.test = { no_public_ip: '밖에서 접속 시험: 이 서버의 공인 주소를 몰라 시험하지 못했습니다.',
+      no_tester: '밖에서 접속 시험: 시험해 줄 다른 공인 서버가 없습니다 (다른 서버를 하나 더 연결하면 됩니다).',
+    }[v.reason] || '밖에서 접속 시험: 시험한 서버가 답하지 않았습니다.';
+  } else {
+    out.test = `밖에서 접속 시험: ${v.tester}에서 ${v.host}로 (${fmtTime(v.at)})`;
+    for (const p of v.ports || []) {
+      const shut = p.error === 'timeout' ? '막힘 (응답 없음)' : '닫힘';
+      if (p.port === 22) {
+        if (p.open) { out.lines.push(['warn', 'SSH(22): 인터넷에 열려 있습니다 — Douve 터미널을 쓰면 닫아도 됩니다 (방화벽·보안 목록에서).']); bump('warn'); }
+        else out.lines.push(['ok', `SSH(22): ${shut}`]);
+      } else if (p.open) {
+        out.lines.push(['ok', `${p.port === 443 ? 'HTTPS(443)' : 'HTTP(80)'}: 밖에서 들어옵니다`]);
+      } else if (d.edge) {
+        out.lines.push(['fail', `${p.port === 443 ? 'HTTPS(443)' : 'HTTP(80)'}: ${shut} — 입구인데 밖에서 닿지 않습니다. 클라우드 방화벽이나 공유기 포트포워딩을 확인하세요.`]);
+        bump('fail');
+      } else {
+        out.lines.push(['info', `${p.port === 443 ? 'HTTPS(443)' : 'HTTP(80)'}: ${shut}${d.path === 'tunnel' ? ' (터널을 쓰므로 필요 없습니다)' : ''}`]);
+      }
+    }
+  }
+  return out;
+}
+
+const DIAG_TAG = { ok: ['정상', ''], info: ['참고', 'sev-info'], warn: ['주의', 'sev-warn'], fail: ['위험', 'sev-crit'] };
+
+async function loadDiag() {
+  const { nodes } = await api('/api/reach');
+  const d = nodes.find((n) => n.id === state.id);
+  if (!d) { $('diag').replaceChildren(el('div', { class: 'meta', text: '진단할 수 없습니다.' })); return; }
+  const r = diagnose(d);
+  const [label, cls] = DIAG_TAG[r.level];
+  const lines = r.lines.map(([lv, text]) => el('div', {}, [el('span', { class: `dot ${lv === 'ok' ? 'on' : lv === 'info' ? '' : 'off'}` }), ' ', el('span', { text })]));
+  $('diag').replaceChildren(
+    el('div', {}, [el('span', { class: `tag ${cls}`, text: label }), ' ', el('span', { text: r.where })]),
+    el('div', { class: 'meta', text: r.path || '' }),
+    el('div', { class: 'meta', text: r.test }),
+    ...lines,
+    d.report_at ? el('div', { class: 'meta', text: `진단 ${fmtTime(d.report_at)}` }) : '',
+  );
+}
+
+async function initNode() {
+  state.id = Number(new URLSearchParams(location.search).get('id'));
+  loadDiag().catch(() => {});
+  setInterval(() => { if (!document.hidden) loadDiag().catch(() => {}); }, 60000);
+  $('diag-run').addEventListener('click', async () => {
+    $('diag-run').disabled = true;
+    show('진단하는 중… (밖에서 접속 시험 포함, 최대 15초)', 'ok');
+    try {
+      await api('/api/reach/run', { node_id: state.id });
+      await new Promise((res) => setTimeout(res, 2500)); // 서버 쪽 진단(STUN) 보고를 조금 기다린다
+      await loadDiag();
+      show('진단했습니다.', 'ok');
+    } catch (e) { show(e.message); }
+    $('diag-run').disabled = false;
+  });
+  try {
+    state.features = (await api('/api/summary')).features;
+    if (state.features && !state.features.monitoring) {
+      for (const id of ['range', 'c-cpu']) $(id)?.closest('.charts, .row')?.setAttribute('hidden', '');
+      document.querySelector('.charts')?.setAttribute('hidden', '');
+    }
+  } catch (_) { /* 기본값 */ }
+  const refresh = () => api(`/api/nodes/${state.id}`).then(renderNode).catch((e) => {
+    if (e.status === 401) location.href = `/login?rd=${encodeURIComponent(location.pathname + location.search)}`;
+    else show(e.message);
+  });
+  await refresh();
+  setInterval(() => { if (!document.hidden) refresh(); }, POLL_MS);
+  loadRecordings().catch(() => {});
+
+  for (const b of $('range').querySelectorAll('button')) {
+    b.addEventListener('click', () => {
+      state.range = b.dataset.range;
+      for (const o of $('range').querySelectorAll('button')) o.classList.toggle('on', o === b);
+      loadRange().catch((e) => show(e.message));
+    });
+  }
+  window.addEventListener('resize', () => loadRange().catch(() => {}));
+
+  $('rename').addEventListener('click', async () => {
+    const name = prompt('새 이름 (영문 소문자·숫자·하이픈)', state.node?.name || '');
+    if (!name) return;
+    try {
+      await api('/api/nodes/rename', { id: state.id, name });
+      await refresh();
+      show('이름을 바꿨습니다.', 'ok');
+    } catch (e) { show(e.message); }
+  });
+  $('edge').addEventListener('click', async () => {
+    const on = !state.node?.edge;
+    const q = on
+      ? `'${state.node?.name}'을(를) 입구(edge)로 지정할까요?\n이 서버의 80·443 포트에서 등록된 서비스를 HTTPS로 공개합니다. 공인 IP가 있고 80·443이 열려 있어야 합니다.`
+      : `'${state.node?.name}'의 입구 역할을 해제할까요?\n이 서버로 들어오던 서비스 접속이 끊깁니다.`;
+    if (!confirm(q)) return;
+    try {
+      await withReauth(() => api('/api/nodes/edge', { id: state.id, edge: on }));
+      await refresh();
+      show(on ? '입구로 지정했습니다.' : '입구 역할을 해제했습니다.', 'ok');
+    } catch (e) { show(e.message); }
+  });
+  $('delete').addEventListener('click', async () => {
+    const name = state.node?.name;
+    if (!confirm(`'${name}' 서버를 Douve에서 삭제할까요?\n수집한 기록도 지워집니다.`)) return;
+    // 접속 중이면 그 서버의 Agent도 지울지 (패스키로 승인하면 서버가 서명을 확인한 뒤 스스로 지움)
+    if (state.node?.connected && confirm(`${window.t('이 서버의 Douve Agent도 지울까요?')}\n${window.t('패스키로 승인하면 서버가 서명을 확인한 뒤 스스로 지웁니다. 취소하면 Agent는 남고, 나중에 서버에서 sudo douve-agent uninstall로 지울 수 있습니다.')}`)) {
+      try {
+        show('서버에서 Agent를 지우는 중…', 'ok');
+        const st = await appAction({ node_id: state.id, op: 'uninstall' });
+        if (!st.ok) { show(`Agent를 지우지 못했습니다: ${st.error}`); return; }
+      } catch (e) {
+        show(signErrorText(e));
+        return;
+      }
+    }
+    try {
+      await withReauth(() => api('/api/nodes/delete', { id: state.id }));
+      location.href = '/dashboard';
+    } catch (e) { show(e.message); }
+  });
+}
+
+document.addEventListener('DOMContentLoaded', () => { if (document.body.dataset.page === 'node') initNode(); });

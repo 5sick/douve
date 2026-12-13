@@ -1,0 +1,68 @@
+#!/usr/bin/env python3
+# 시험용 가짜 Xvnc: 유닉스 소켓에서 최소한의 RFB 서버 노릇을 한다 (desktop_flow.sh).
+# 인증 없음(None) → 단색 화면 한 장 → 받은 키·클립보드를 소켓 옆 파일에 적는다. 접속하면 서버 쪽 클립보드도 한 번 보낸다.
+import os, socket, struct, sys, threading
+
+args = sys.argv[1:]
+def opt(name, default=None):
+    return args[args.index(name) + 1] if name in args else default
+path = opt('-rfbunixpath')
+w, h = (int(x) for x in opt('-geometry', '800x600').split('x'))
+if '-rfbport' not in args or opt('-rfbport') != '-1' or opt('-SecurityTypes') != 'None' or opt('-rfbunixmode') != '0600':
+    sys.exit('가짜 Xvnc: Douve가 줘야 할 옵션이 없다: ' + ' '.join(args))
+d = os.path.dirname(path)
+COLOR = bytes([0x22, 0x88, 0xcc, 0])
+
+def recvn(c, n):
+    b = b''
+    while len(b) < n:
+        p = c.recv(n - len(b))
+        if not p: raise EOFError
+        b += p
+    return b
+
+def log(name, text):
+    with open(os.path.join(d, name), 'a') as f: f.write(text + '\n')
+
+def serve(c):
+    try:
+        c.sendall(b'RFB 003.008\n'); recvn(c, 12)
+        c.sendall(bytes([1, 1])); recvn(c, 1)          # 보안 방식: None
+        c.sendall(struct.pack('>I', 0))                 # SecurityResult OK
+        recvn(c, 1)                                     # ClientInit
+        name = b'fake@douve'
+        c.sendall(struct.pack('>HHBBBBHHHBBB3xI', w, h, 32, 24, 0, 1, 255, 255, 255, 16, 8, 0, len(name)) + name)
+        log('clients', 'connected')
+        sent_clip = False
+        while True:
+            t = recvn(c, 1)[0]
+            if t == 0: recvn(c, 19)
+            elif t == 2:
+                n = struct.unpack('>xH', recvn(c, 3))[0]; recvn(c, 4 * n)
+            elif t == 3:
+                inc, x, y, rw, rh = struct.unpack('>BHHHH', recvn(c, 9))
+                if not inc:
+                    c.sendall(struct.pack('>BxHHHHHi', 0, 1, 0, 0, w, h, 0) + COLOR * (w * h))
+                    if not sent_clip:
+                        text = b'from-server-clip'
+                        c.sendall(struct.pack('>B3xI', 3, len(text)) + text)
+                        sent_clip = True
+            elif t == 4:
+                down, key = struct.unpack('>BxxI', recvn(c, 7))
+                if down: log('keys', hex(key))
+            elif t == 5: recvn(c, 5)
+            elif t == 6:
+                n = struct.unpack('>3xi', recvn(c, 7))[0]
+                log('cut', recvn(c, n).decode('latin-1') if n >= 0 else 'extended:' + recvn(c, -n).hex())
+            else:
+                log('clients', 'unknown message %d' % t); return
+    except (EOFError, OSError):
+        pass
+    finally:
+        log('clients', 'closed'); c.close()
+
+s = socket.socket(socket.AF_UNIX)
+s.bind(path); os.chmod(path, 0o600); s.listen(4)
+while True:
+    c, _ = s.accept()
+    threading.Thread(target=serve, args=(c,), daemon=True).start()

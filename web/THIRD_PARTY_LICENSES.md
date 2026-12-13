@@ -99,3 +99,12 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 ```
 "QR Code"는 DENSO WAVE INCORPORATED의 등록 상표다.
+
+---
+
+원격 화면에 noVNC 1.5.0(@novnc/novnc)을 내장한다 (web/novnc.js — 원본 lib/ 모듈을 고치지 않고 `scripts/vendor-novnc.mjs`로 이어 붙인 것).
+원본: https://github.com/novnc/noVNC (v1.5.0). 핵심 라이브러리는 MPL-2.0이며, 포함된 pako(zlib 포트)는 MIT다.
+
+noVNC is Copyright (C) 2022 The noVNC Authors.
+The noVNC core library files are licensed under the MPL 2.0 (Mozilla Public License 2.0):
+https://www.mozilla.org/MPL/2.0/ — the source of the bundled files is available at the repository above.

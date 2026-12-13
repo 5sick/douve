@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <script src="/static/i18n-en.js"></script>
 <script src="/static/i18n.js"></script>
+<script src="/static/theme.js"></script>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Douve 서버</title>
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
@@ -14,7 +15,9 @@
 <link rel="stylesheet" href="/static/style.css">
 <script src="/static/icons.js" defer></script>
 <script src="/static/app.js" defer></script>
-<script src="/static/dashboard.js" defer></script>
+<script src="/static/ui.js" defer></script>
+<script src="/static/node.js" defer></script>
+<script src="/static/security.js" defer></script>
 </head>
 <body data-page="node" data-shell="servers">
 <main class="wide">
@@ -26,6 +29,7 @@
     </div>
     <div class="actions">
       <a id="open-term" class="btn small primary" target="_blank" rel="noopener" hidden>터미널</a>
+      <a id="open-desk" class="btn small" target="_blank" rel="noopener" hidden>원격 화면</a>
       <button id="edge" class="small">입구로 지정</button>
       <button id="rename" class="small">이름 변경</button>
       <button id="delete" class="small danger">삭제</button>
@@ -53,6 +57,10 @@
 
   <div class="cols">
     <section>
+      <div id="node-security-box" hidden>
+        <div class="row"><h2>보안</h2><a class="meta" href="/security">모든 서버 →</a></div>
+        <div id="node-security" class="stack"></div>
+      </div>
       <div class="row"><h2>연결 진단</h2><button id="diag-run" class="small">다시 진단</button></div>
       <div class="card stack" id="diag"><div class="meta">불러오는 중…</div></div>
       <div id="reach-box" hidden>
@@ -69,11 +77,12 @@
     <section>
       <h2>컨테이너</h2>
       <ul class="list" id="containers"></ul>
+      <div id="containers-hint" class="meta stack" hidden></div>
       <h2>WireGuard 피어</h2>
       <ul class="list" id="wg"></ul>
       <h2>열린 포트</h2>
       <ul class="list" id="ports"></ul>
-      <div class="row"><h2>터미널 기록</h2><button id="recordings-clear" class="small danger" hidden>모두 삭제</button></div>
+      <div class="row"><h2>터미널 기록</h2><span class="row"><a id="recordings-all" class="meta" href="/recordings">모든 기록 →</a><button id="recordings-clear" class="small danger" hidden>모두 삭제</button></span></div>
       <ul class="list" id="recordings"></ul>
     </section>
   </div>

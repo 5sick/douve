@@ -4,7 +4,7 @@
 # 사용: tests/e2e/tailscale_flow.sh [douve-hub 경로]
 set -u
 export DOUVE_LANG=ko # CLI 출력 언어 고정 (영어 확인은 따로)
-HUB=${1:-build/hub/douve-hub}
+HUB=${1:-build/douve-hub}
 P=18895
 DIR=$(mktemp -d); trap 'kill $(jobs -p) 2>/dev/null; rm -rf "$DIR"' EXIT
 PASS=0; FAIL=0

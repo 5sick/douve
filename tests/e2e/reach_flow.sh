@@ -4,7 +4,7 @@
 # 사용: tests/e2e/reach_flow.sh [douve-hub 경로] [dist 디렉터리]
 set -u
 export DOUVE_LANG=ko
-HUB=$(realpath "${1:-build/hub/douve-hub}")
+HUB=$(realpath "${1:-build/douve-hub}")
 DIST=$(cd "${2:-dist}" && pwd)
 AGENT="$DIST/douve-agent-linux-$(uname -m | sed 's/x86_64/amd64/; s/aarch64/arm64/')"
 HP=18880; EP=18881; SA=18882; SB=18883; UP=18884

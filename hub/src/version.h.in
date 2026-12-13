@@ -1,5 +1,0 @@
-#pragma once
-
-namespace douve {
-inline constexpr const char* kVersion = "@DOUVE_VERSION@";
-} // namespace douve

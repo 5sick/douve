@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <script src="/static/i18n-en.js"></script>
 <script src="/static/i18n.js"></script>
+<script src="/static/theme.js"></script>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Douve 터미널</title>
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
@@ -16,6 +17,7 @@
 <script src="/static/app.js" defer></script>
 <script src="/static/xterm.js" defer></script>
 <script src="/static/addon-fit.js" defer></script>
+<script src="/static/view.js" defer></script>
 <script src="/static/terminal.js" defer></script>
 </head>
 <body data-page="terminal" class="term-page">
@@ -25,11 +27,61 @@
   <select id="term-user" hidden></select>
   <span id="term-status" class="meta"></span>
   <span class="spacer"></span>
+  <button id="term-find" class="small" hidden title="출력에서 찾기 (Ctrl+Shift+F)">찾기</button>
+  <button id="term-view" class="small" hidden>보기</button>
   <button id="term-files" class="small" hidden>파일</button>
+  <button id="term-tabs" class="small" hidden title="여러 터미널을 탭으로 (이 세션은 그대로 이어서)">탭으로</button>
   <button id="term-connect" class="small primary" hidden>연결</button>
   <button id="term-close" class="small" hidden>닫기</button>
 </header>
+<div id="replay-bar" class="replay-bar" hidden>
+  <button id="rp-play" class="small primary">재생</button>
+  <span id="rp-time" class="meta" data-no-i18n></span>
+  <input type="range" id="rp-seek" min="0" max="1000" value="0" aria-label="재생 위치">
+  <select id="rp-speed" aria-label="속도"><option value="0.5">0.5×</option><option value="1" selected>1×</option><option value="2">2×</option><option value="4">4×</option><option value="8">8×</option></select>
+  <label class="check"><input type="checkbox" id="rp-skip" checked> 쉬는 시간 줄이기</label>
+  <span class="rp-find"><input id="rp-q" placeholder="녹화 전체에서 찾기" autocomplete="off" spellcheck="false"><button id="rp-find" class="small">찾기</button><span id="rp-found" class="meta" data-no-i18n></span></span>
+</div>
+<div id="term-search" class="term-search" hidden>
+  <input id="search-q" placeholder="출력에서 찾기" autocomplete="off" spellcheck="false">
+  <span id="search-count" class="meta" data-no-i18n></span>
+  <button id="search-prev" class="small" title="이전 (Shift+Enter)" aria-label="이전">↑</button>
+  <button id="search-next" class="small" title="다음 (Enter)" aria-label="다음">↓</button>
+  <button id="search-close" class="small" title="닫기 (Esc)" aria-label="닫기">✕</button>
+</div>
 <div id="term" class="term-box"></div>
+<div id="drop-hint" class="drop-hint" hidden><span>여기에 놓으면 서버에 올립니다</span></div>
+<div id="term-keys" class="term-keys" hidden>
+  <button data-key="esc">Esc</button><button data-key="tab">Tab</button>
+  <button data-key="ctrl" id="key-ctrl" aria-pressed="false">Ctrl</button>
+  <button data-key="left" aria-label="왼쪽">←</button><button data-key="down" aria-label="아래">↓</button>
+  <button data-key="up" aria-label="위">↑</button><button data-key="right" aria-label="오른쪽">→</button>
+  <button data-key="|">|</button><button data-key="~">~</button><button data-key="/">/</button><button data-key="-">-</button>
+</div>
+<dialog id="drop-dialog">
+  <div class="stack">
+    <h2>파일 올리기 <span class="meta" id="drop-user" data-no-i18n></span></h2>
+    <label class="field">올릴 폴더 <input id="drop-dir" autocomplete="off" spellcheck="false"></label>
+    <ul class="list" id="drop-list"></ul>
+    <p class="meta">파일마다 패스키로 승인하고, 서버가 그 서명과 내용(SHA-256)을 직접 확인합니다. 같은 이름의 파일이 있으면 바꿔 씁니다.</p>
+    <div class="row end">
+      <button type="button" class="small" id="drop-cancel">취소</button>
+      <button type="button" class="primary small" id="drop-go">올리기</button>
+    </div>
+  </div>
+</dialog>
+<dialog id="paste-dialog">
+  <div class="stack">
+    <h2>여러 줄 붙여넣기</h2>
+    <p class="meta"><span id="paste-count" data-no-i18n></span><span>줄입니다. 붙여 넣으면 줄마다 바로 실행될 수 있습니다.</span></p>
+    <pre id="paste-preview" class="cmd paste-preview" data-no-i18n></pre>
+    <div class="row end">
+      <button type="button" class="small" id="paste-cancel">취소</button>
+      <button type="button" class="small" id="paste-one">한 줄로 붙여넣기</button>
+      <button type="button" class="primary small" id="paste-go">그대로 붙여넣기</button>
+    </div>
+  </div>
+</dialog>
 <dialog id="files-dialog">
   <div class="stack">
     <h2>파일 <span class="meta" id="files-user"></span></h2>
@@ -46,8 +98,28 @@
       <label class="field">파일 경로 <input id="down-path" autocomplete="off" placeholder="예: /var/log/syslog" required></label>
       <div class="row end"><button class="primary small" id="down-go">내려받기</button></div>
     </form>
+    <div class="meta" id="files-cwd" data-no-i18n></div>
     <div class="meta" id="files-status"></div>
     <div class="row end"><button class="small" id="files-close">닫기</button></div>
+  </div>
+</dialog>
+<dialog id="view-dialog">
+  <div class="stack view-settings">
+    <h2>터미널 보기</h2>
+    <label class="field"><span>색 테마</span><select id="tv-theme"></select></label>
+    <div class="field"><span>글꼴</span><div id="tv-font"></div></div>
+    <label class="field"><span>글자 크기 <b id="tv-size-v" data-no-i18n></b></span><input type="range" id="tv-size" min="9" max="32" step="1"></label>
+    <label class="field"><span>줄 간격</span>
+      <select id="tv-line"><option value="1">1.0</option><option value="1.1">1.1</option><option value="1.2">1.2</option><option value="1.3">1.3</option><option value="1.5">1.5</option></select></label>
+    <label class="field"><span>커서</span>
+      <select id="tv-cursor"><option value="bar">세로 막대</option><option value="block">블록</option><option value="underline">밑줄</option></select></label>
+    <label class="check"><input type="checkbox" id="tv-blink"> 커서 깜빡임</label>
+    <label class="check"><input type="checkbox" id="tv-paste"> 여러 줄을 붙여 넣기 전에 묻기</label>
+    <label class="check"><input type="checkbox" id="tv-copysel"> 선택하면 바로 복사</label>
+    <label class="check"><input type="checkbox" id="tv-osc52"> 서버 프로그램의 복사를 내 클립보드로 (tmux·vim 등)</label>
+    <label class="check"><input type="checkbox" id="tv-keys"> 특수 키 줄 보이기 (Esc·Tab·Ctrl·화살표 — 터치 화면은 항상)</label>
+    <p class="meta">이 브라우저에만 저장됩니다. 화면 전체의 테마·글꼴은 계정 화면에서 바꿉니다.</p>
+    <div class="row end"><button type="button" class="small" id="tv-reset">기본값으로</button><button type="button" class="primary small" id="tv-close">닫기</button></div>
   </div>
 </dialog>
 <p id="msg" class="msg" role="status"></p>

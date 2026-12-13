@@ -30,6 +30,22 @@ async function api(path, body) {
   return data;
 }
 
+// entryNode: 터미널·원격 화면이 쓰는 서버 정보. 운영자 이상은 서버 정보 그대로, 서버 계정만 있는 일반 사용자는
+// 자기 계정 하나만 담긴 최소 정보 (member: true — 파일 전송 같은 서버 작업은 쓸 수 없다).
+async function entryNode(nodeId) {
+  try {
+    return await api(`/api/nodes/${nodeId}`);
+  } catch (e) {
+    if (e.status !== 403 && e.status !== 404) throw e;
+    const { logins } = await api('/api/logins');
+    const l = logins.find((x) => x.node_id === nodeId);
+    if (!l) throw e;
+    const inventory = { terminal_users: [l.account] };
+    if (l.desktop) inventory.desktop = { xvnc: l.xvnc, sessions: l.desktop_running ? [{ account: l.account }] : [] };
+    return { id: l.node_id, name: l.name, connected: l.connected, inventory, member: true };
+  }
+}
+
 function show(msg, kind = 'error') {
   const el = $('msg');
   el.textContent = msg;
@@ -81,6 +97,31 @@ function friendlyWebAuthnError(e) {
   return e.message || String(e);
 }
 
+// 패스키 서명 요청: 서명할 문장(optionsUrl) → 이 기기의 패스키 → 제출(submitUrl). 제출 응답을 돌려준다.
+// (로그인·재확인·터미널·파일·서버 작업·신뢰 목록 승인·백업 되돌리기가 모두 이 흐름)
+async function passkeySign(optionsUrl, body, submitUrl) {
+  const opts = await api(optionsUrl, body);
+  const cred = await navigator.credentials.get({ publicKey: toRequestOptions(opts.publicKey) });
+  return api(submitUrl, { pending: opts.pending, credential: assertionJson(cred) });
+}
+
+// 서명한 서버 작업이 끝날 때까지 기다린다 (statusUrl?rid=, 처음 3초는 자주, 그다음 1초마다, 15분까지)
+async function waitDone(statusUrl, rid, timeoutMessage = '서버에서 답이 없습니다. 잠시 후 다시 확인하세요.') {
+  for (let i = 0; i < 900; i++) {
+    await new Promise((r) => setTimeout(r, i < 10 ? 300 : 1000));
+    const st = await api(`${statusUrl}?rid=${encodeURIComponent(rid)}`);
+    if (st.done) return st;
+  }
+  throw new Error(timeoutMessage);
+}
+
+// 서명이 안 될 때 사람 말로 (서버가 믿는 패스키 없음, 패스키 없음, 브라우저 패스키 오류)
+function signErrorText(e) {
+  if (e.message === 'term_trust_missing') return '이 서버가 믿는 패스키가 이 계정에 없습니다. 새로 등록한 패스키라면 관리자가 서버 화면에서 터미널 신뢰 목록 변경을 승인해야 합니다.';
+  if (e.message === 'passkey_required') return '패스키가 필요합니다. 계정 화면에서 등록하세요.';
+  return e.name ? friendlyWebAuthnError(e) : e.message;
+}
+
 // ---------- 로그인 화면 ----------
 
 const LOGIN_ERRORS = {
@@ -126,9 +167,7 @@ async function initLogin() {
     btn.disabled = true;
     show('');
     try {
-      const opts = await api('/auth/passkey/login/options', { rd });
-      const cred = await navigator.credentials.get({ publicKey: toRequestOptions(opts.publicKey) });
-      const res = await api('/auth/passkey/login/verify', { pending: opts.pending, credential: assertionJson(cred) });
+      const res = await passkeySign('/auth/passkey/login/options', { rd }, '/auth/passkey/login/verify');
       location.assign(res.redirect || '/account');
     } catch (e) {
       show(e.name ? friendlyWebAuthnError(e) : e.message);
@@ -140,9 +179,7 @@ async function initLogin() {
 // ---------- 계정 화면 ----------
 
 async function reauth() {
-  const opts = await api('/auth/passkey/reauth/options', {});
-  const cred = await navigator.credentials.get({ publicKey: toRequestOptions(opts.publicKey) });
-  await api('/auth/passkey/reauth/verify', { pending: opts.pending, credential: assertionJson(cred) });
+  await passkeySign('/auth/passkey/reauth/options', {}, '/auth/passkey/reauth/verify');
 }
 
 // 재인증이 필요하다고 하면 패스키 확인 후 한 번 더 시도
@@ -224,6 +261,60 @@ async function loadPasskeys() {
     row.append(info, del);
     ul.append(li([row]));
   }
+}
+
+// 명령줄 도구(douve login) 연결 목록. 운영자 이상만 쓸 수 있어 그 밖의 계정에는 보이지 않는다.
+async function loadCliTokens() {
+  let tokens;
+  try { ({ tokens } = await api('/api/cli/tokens')); } catch (_) { return; }
+  // douve ssh가 꺼져 있으면(설정 → 켜는 기능) 연결한 컴퓨터가 있을 때만 보인다 (끊을 수 있게)
+  const { features } = await api('/api/summary').catch(() => ({}));
+  if (!(features && features.ssh) && !tokens.length) return;
+  $('cli-box').hidden = false;
+  loadCliDownloads().catch(() => {});
+  const ul = $('cli-tokens');
+  ul.replaceChildren();
+  if (tokens.length === 0) ul.append(li([text('span', '연결한 컴퓨터가 없습니다.', 'meta')]));
+  for (const k of tokens) {
+    const del = text('button', '연결 끊기', 'small danger');
+    del.addEventListener('click', async () => {
+      try {
+        await api('/api/cli/tokens/revoke', { id: k.id });
+        show('연결을 끊었습니다.', 'ok');
+        await loadCliTokens();
+      } catch (e) { show(e.message); }
+    });
+    const info = document.createElement('div');
+    const name = text('div', k.name || '-');
+    name.dataset.noI18n = '';
+    info.append(name, text('div', `등록 ${fmtTime(k.created_at)} · 마지막 사용 ${fmtTime(k.last_used_at)}`, 'meta'));
+    const row = document.createElement('div');
+    row.className = 'row';
+    row.append(info, del);
+    ul.append(li([row]));
+  }
+}
+
+const CLI_OS = { 'douve-linux-amd64': '리눅스 (x86-64)', 'douve-linux-arm64': '리눅스 (ARM64)', 'douve-darwin-arm64': '맥 (Apple Silicon)',
+  'douve-darwin-amd64': '맥 (Intel)', 'douve-windows-amd64.exe': '윈도우 (x86-64)' };
+async function loadCliDownloads() {
+  const d = await api('/api/cli/downloads');
+  $('cli-usage').textContent = `douve login ${d.hub}\ndouve ssh <${window.t('계정')}>@<${window.t('서버 이름')}>`;
+  const box = $('cli-files');
+  if (!d.files.length) {
+    box.replaceChildren(text('div', '이 Hub에는 내려받을 파일이 없습니다. 공개 릴리스에서 받으세요.', 'meta'));
+    return;
+  }
+  box.replaceChildren(...d.files.map((f) => {
+    const a = document.createElement('a');
+    a.href = f.url;
+    a.textContent = CLI_OS[f.name] || f.name;
+    const row = document.createElement('div');
+    const sum = text('span', ` · SHA-256 ${f.sha256}`, 'meta');
+    sum.dataset.noI18n = '';
+    row.append(a, sum);
+    return row;
+  }));
 }
 
 async function loadSessions() {
@@ -401,7 +492,7 @@ async function initAccount() {
     await loadSessions();
     show('다른 기기를 모두 로그아웃했습니다.', 'ok');
   });
-  await Promise.all([loadPasskeys(), loadSessions()]);
+  await Promise.all([loadPasskeys(), loadSessions(), loadCliTokens()]);
 }
 
 // ---------- 초대 수락 ----------
@@ -446,14 +537,33 @@ async function initInvite() {
 
 // ---------- 공통 레이아웃 (사이드바 / 모바일 하단 탭) ----------
 // need: 이 메뉴를 쓰는 데 필요한 역할 (서버가 API로 다시 확인한다 — 여기서는 숨기기만)
+// 메뉴는 대상별로 다섯 개다 (docs/roadmap.md "지금 방향"): 홈·서버·앱·사람·설정. 계정은 아래쪽.
 const NAV = [
   { key: 'home', href: '/', label: '홈', icon: 'house' },
   { key: 'servers', href: '/dashboard', label: '서버', icon: 'server', need: 'operator' },
-  { key: 'services', href: '/services', label: '서비스', icon: 'app-window', need: 'operator' },
-  { key: 'security', href: '/security', label: '보안', icon: 'shield-check', need: 'admin' },
+  { key: 'apps', href: '/apps', label: '앱', icon: 'package', need: 'operator' },
+  { key: 'people', href: '/people', label: '사람', icon: 'user', need: 'admin' },
   { key: 'settings', href: '/settings', label: '설정', icon: 'settings', need: 'admin' },
   { key: 'account', href: '/account', label: '계정', icon: 'user' },
 ];
+// 메뉴 안의 탭. 화면의 data-shell이 탭 key다
+const SECTIONS = {
+  servers: [
+    { key: 'servers', href: '/dashboard', label: '서버 목록', need: 'operator' },
+    { key: 'security', href: '/security', label: '보안', need: 'admin' },
+  ],
+  apps: [
+    { key: 'apps', href: '/apps', label: '앱', need: 'admin' },
+    { key: 'services', href: '/services', label: '서비스', need: 'operator' },
+    { key: 'backups', href: '/backups', label: '백업', need: 'admin' },
+  ],
+  people: [
+    { key: 'people', href: '/people', label: '사용자', need: 'admin' },
+    { key: 'access', href: '/access', label: '출입 기록', need: 'admin' },
+    { key: 'recordings', href: '/recordings', label: '터미널 녹화', need: 'operator' },
+  ],
+};
+const sectionOf = (key) => Object.keys(SECTIONS).find((sec) => SECTIONS[sec].some((t) => t.key === key)) || key;
 const ROLE_RANK = { app: 0, operator: 1, admin: 2 };
 const roleAllows = (role, need) => !need || (ROLE_RANK[role] ?? 0) >= ROLE_RANK[need];
 
@@ -484,11 +594,12 @@ function mountShell(active) {
   side.append(brand);
   const counts = {};
   const items = {};
+  const section = sectionOf(active);
   for (const n of NAV) {
     const a = document.createElement('a');
-    a.className = `nav-item${n.key === active ? ' on' : ''}${n.wide ? ' wide-only' : ''}`;
+    a.className = `nav-item${n.key === section ? ' on' : ''}${n.wide ? ' wide-only' : ''}`;
     a.href = n.href;
-    if (n.key === active) a.setAttribute('aria-current', 'page');
+    if (n.key === section) a.setAttribute('aria-current', 'page');
     const label = document.createElement('span');
     label.textContent = n.label;
     const c = document.createElement('span');
@@ -510,17 +621,42 @@ function mountShell(active) {
   const content = document.createElement('div');
   content.className = 'content';
   while (document.body.firstChild) content.append(document.body.firstChild);
+  // 메뉴 안의 탭 (예: 앱 → 앱·서비스·백업). 역할을 알기 전에는 숨긴다
+  const tabs = {};
+  if (SECTIONS[section]) {
+    const bar = document.createElement('nav');
+    bar.className = 'subnav';
+    bar.setAttribute('aria-label', NAV.find((n) => n.key === section)?.label || '');
+    for (const t of SECTIONS[section]) {
+      const a = document.createElement('a');
+      a.href = t.href;
+      a.textContent = t.label;
+      if (t.key === active) { a.className = 'on'; a.setAttribute('aria-current', 'page'); }
+      a.hidden = true;
+      tabs[t.key] = { a, need: t.need };
+      bar.append(a);
+    }
+    const main = content.querySelector('main');
+    (main || content).prepend(bar);
+  }
   shell.append(side, content);
   document.body.append(shell);
 
   const refresh = () => api('/api/summary').then((s) => {
     who.textContent = s.email;
     for (const n of NAV) items[n.key].hidden = !roleAllows(s.role, n.need);
-    const here = NAV.find((n) => n.key === active);
-    if (here && !roleAllows(s.role, here.need)) location.replace('/');
+    for (const t of Object.values(tabs)) t.a.hidden = !roleAllows(s.role, t.need);
+    // 메뉴는 그 사람이 열 수 있는 첫 탭으로 (운영자의 "앱"은 서비스 화면)
+    for (const n of NAV) {
+      const first = (SECTIONS[n.key] || []).find((t) => roleAllows(s.role, t.need));
+      if (first) items[n.key].href = first.href;
+    }
+    const here = NAV.find((n) => n.key === section);
+    const tab = tabs[active];
+    if ((here && !roleAllows(s.role, here.need)) || (tab && !roleAllows(s.role, tab.need))) location.replace('/');
     const set = (k, n) => { counts[k].textContent = n; counts[k].hidden = !n; };
-    set('servers', s.alerts + (s.servers - s.online));
-    set('security', s.security_open);
+    // 홈의 "확인할 것"과 같은 기준: 열린 알림 + 보안 이슈 (응답 없는 서버는 알림으로 이미 셈)
+    set('servers', s.alerts + (s.security_open || 0));
   }).catch(() => {});
   refresh();
   setInterval(() => { if (!document.hidden) refresh(); }, 60000);

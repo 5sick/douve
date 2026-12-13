@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright';
 
 const here = dirname(fileURLToPath(import.meta.url));
-const hubBin = resolve(process.argv[2] || join(here, '../../../build/hub/douve-hub'));
+const hubBin = resolve(process.argv[2] || join(here, '../../../build/douve-hub'));
 const dir = mkdtempSync(join(tmpdir(), 'douve-invite-'));
 const db = join(dir, 'hub.db');
 const cfgPath = join(dir, 'hub.json');

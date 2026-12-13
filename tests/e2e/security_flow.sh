@@ -4,7 +4,7 @@
 # 사용: tests/e2e/security_flow.sh [douve-hub 경로] [dist 디렉터리]
 set -u
 export DOUVE_LANG=ko # CLI 출력 언어 고정 (영어 확인은 따로)
-HUB=${1:-build/hub/douve-hub}
+HUB=${1:-build/douve-hub}
 DIST=$(cd "${2:-dist}" && pwd)
 AGENT="$DIST/douve-agent-linux-$(uname -m | sed 's/x86_64/amd64/; s/aarch64/arm64/')"
 HP=18880; TP=18881

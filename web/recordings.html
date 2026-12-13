@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<script src="/static/i18n-en.js"></script>
+<script src="/static/i18n.js"></script>
+<script src="/static/theme.js"></script>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Douve 터미널 기록</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="icon" href="/favicon.ico" sizes="32x32">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<link rel="manifest" href="/manifest.webmanifest">
+<meta name="theme-color" content="#0c1424">
+<link rel="stylesheet" href="/static/style.css">
+<script src="/static/icons.js" defer></script>
+<script src="/static/app.js" defer></script>
+<script src="/static/ui.js" defer></script>
+<script src="/static/recordings.js" defer></script>
+</head>
+<body data-page="recordings" data-shell="recordings">
+<main class="wide">
+  <div class="meta"><a href="/dashboard">← 서버</a></div>
+  <header class="top">
+    <div>
+      <h1>터미널 기록</h1>
+      <div class="meta" id="summary">불러오는 중…</div>
+    </div>
+  </header>
+  <p class="meta">웹 터미널의 화면 출력은 녹화됩니다 (입력은 녹화하지 않음, 30일 보관). 재생하려면 패스키로 다시 확인합니다.
+    <span id="scope-note"></span></p>
+  <div class="filters">
+    <select id="f-node" aria-label="서버"></select>
+    <select id="f-who" aria-label="사람" hidden></select>
+    <input id="f-q" placeholder="찾기 (계정·사람·서버)" autocomplete="off">
+  </div>
+  <ul class="list card" id="recs"></ul>
+  <p id="msg" class="msg" role="status"></p>
+</main>
+</body>
+</html>

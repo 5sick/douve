@@ -3,7 +3,7 @@
 # 사용: tests/e2e/agent_flow.sh [douve-hub 경로] [dist 디렉터리]
 set -u
 export DOUVE_LANG=ko # CLI 출력 언어 고정 (영어 확인은 따로)
-HUB=${1:-build/hub/douve-hub}
+HUB=${1:-build/douve-hub}
 DIST=$(cd "${2:-dist}" && pwd)
 AGENT="$DIST/douve-agent-linux-$(uname -m | sed 's/x86_64/amd64/; s/aarch64/arm64/')"
 PORT=18810
@@ -22,8 +22,18 @@ cat > "$DIR/hub.json" <<JSON
 {"public_url":"$BASE","cookie_domain":"localhost","database_path":"$DIR/hub.db",
  "listen_port":$PORT,"allowed_emails":["test@example.com"],"agent_dir":"$DIR/rel"}
 JSON
-"$HUB" --config "$DIR/hub.json" >"$DIR/hub.log" 2>&1 &
-for _ in $(seq 50); do curl -sf "$BASE/healthz" >/dev/null && break; sleep 0.1; done
+start_hub() {
+    "$HUB" --config "$DIR/hub.json" >>"$DIR/hub.log" 2>&1 &
+    HUB_PID=$!
+    for _ in $(seq 50); do curl -sf "$BASE/healthz" >/dev/null && break; sleep 0.1; done
+}
+# 배포 파일을 넣고 Hub를 재시작한다 (make upgrade와 같은 순서). Hub는 시작할 때 있던 판을 접속 때 바로 지시한다.
+restart_hub() {
+    kill "$HUB_PID" 2>/dev/null
+    wait "$HUB_PID" 2>/dev/null || true
+    start_hub
+}
+start_hub
 
 # 로그인 세션을 DB에 직접 만든다 (로그인 자체는 google_flow·passkey_flow가 검증)
 mksession() { # 토큰 reauth_at
@@ -102,6 +112,8 @@ names=$(echo "$out" | python3 -c 'import json,sys; print(",".join(x["name"] for 
 detail=$(api "$BASE/api/nodes/1")
 echo "$detail" | python3 -c 'import json,sys; d=json.load(sys.stdin)["inventory"]; assert d["system"]["cpus"]>0 and isinstance(d["ports"], list)' 2>/dev/null \
     && ok "인벤토리 수신 (시스템·포트)" || bad "인벤토리"
+echo "$detail" | python3 -c 'import json,sys; a=json.load(sys.stdin)["recent"][-1]["agent"]; assert 0 < a["fds"] < 100 and 0 < a["goroutines"] < 500 and a["rss"] > 0' 2>/dev/null \
+    && ok "Agent 자신의 자원 수신 (열린 파일·고루틴·메모리, 평소 범위)" || bad "Agent 자원 ($(echo "$detail" | python3 -c 'import json,sys; print(json.load(sys.stdin)["recent"][-1].get("agent"))' 2>&1))"
 code=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/api/nodes")
 [ "$code" = 401 ] && ok "로그인 없이 노드 목록 거부" || bad "노드 목록 인증 ($code)"
 
@@ -129,18 +141,35 @@ kill $AGENT_PID 2>/dev/null
 mkdir -p "$DIR/bin"; cp "$AGENT" "$DIR/bin/douve-agent"
 echo "e2e-next" > "$DIR/rel/VERSION"
 rm -f "$DIR/rel/SHA256SUMS.minisig"
+restart_hub
 STATE_DIRECTORY="$DIR/state" timeout 4 "$DIR/bin/douve-agent" run --dir "$DIR/cli" >"$DIR/unsigned.log" 2>&1
-grep -q "서명 없는 릴리스는 받지 않습니다" "$DIR/unsigned.log" && cmp -s "$DIR/bin/douve-agent" "$AGENT" \
-    && ok "서명 없는 업데이트 거부" || bad "서명 없는 업데이트 ($(tail -3 "$DIR/unsigned.log"))"
+# 서명도 관리자 승인도 없는 판은 Hub가 지시하지 않는다 (Agent 쪽 거부는 단위 시험이 확인한다)
+grep -q "Agent 업데이트 승인 대기: e2e-next" "$DIR/hub.log" && ! grep -q "자동 업데이트 시작" "$DIR/unsigned.log" \
+    && cmp -s "$DIR/bin/douve-agent" "$AGENT" \
+    && ok "서명 없는 판은 승인 전에 지시하지 않음" || bad "서명 없는 업데이트 ($(tail -3 "$DIR/unsigned.log"))"
+# hub.json release_keys: Hub가 승인 없이 올릴 판의 서명 키 (Agent는 자기 trusted-keys로 따로 판단한다)
+trust_release_key() {
+    python3 - "$DIR/hub.json" "$1" <<'PY2'
+import json, sys
+c = json.load(open(sys.argv[1]))
+key = [l for l in open(sys.argv[2]).read().splitlines() if l and not l.startswith("untrusted comment:")][0]
+c["release_keys"] = c.get("release_keys", []) + [key]
+json.dump(c, open(sys.argv[1], "w"))
+PY2
+}
 SIGN="$DIST/douve-sign"
 "$SIGN" keygen "$DIR/other.key" "$DIR/other.pub" >/dev/null
 "$SIGN" sign "$DIR/other.key" "$DIR/rel/SHA256SUMS" e2e-next >/dev/null
+trust_release_key "$DIR/other.pub" # Hub는 믿고 지시하지만 Agent는 이 키를 모른다
+restart_hub
 STATE_DIRECTORY="$DIR/state" timeout 4 "$DIR/bin/douve-agent" run --dir "$DIR/cli" >"$DIR/untrusted.log" 2>&1
 grep -q "신뢰하는 키로 만든 서명이 아닙니다" "$DIR/untrusted.log" && ok "믿지 않는 키의 서명 거부" || bad "다른 키 ($(tail -3 "$DIR/untrusted.log"))"
 "$SIGN" keygen "$DIR/test.key" "$DIR/test.pub" >/dev/null
 "$SIGN" sign "$DIR/test.key" "$DIR/rel/SHA256SUMS" e2e-next >/dev/null
+trust_release_key "$DIR/test.pub"
 cp "$DIR/test.pub" "$DIR/cli/trusted-keys"
 rm -f "$DIR/state/last-update.json"
+restart_hub
 STATE_DIRECTORY="$DIR/state" timeout 8 "$DIR/bin/douve-agent" run --dir "$DIR/cli" >"$DIR/upd.log" 2>&1
 rc=$?
 grep -q "새 버전으로 재시작" "$DIR/upd.log" && [ "$(grep -c 'douve-agent 시작' "$DIR/upd.log")" = 2 ] \

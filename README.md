@@ -13,7 +13,7 @@ service monitoring, and a home dashboard — for one server or a handful of them
 
 <p align="center"><img src="docs/images/home.png" alt="Douve home dashboard" width="760"></p>
 
-> **Status: v0.1 — early.** Douve runs the author's own servers every day, but it is young, has a
+> **Status: v0.3 — early.** Douve runs the author's own servers every day, but it is young, has a
 > single maintainer and has **not had an external security audit**. Read [SECURITY.md](SECURITY.md)
 > before putting it in front of anything important.
 
@@ -32,6 +32,9 @@ Douve is one install that covers the *front door* part of that, with secure defa
   accounts, account and important-file changes (`authorized_keys`, `sudoers`, `sshd_config`, …),
   newly opened ports. Things you do in the Douve terminal are attributed to you and not alerted.
   Mark an issue *Acknowledged* (quiet for 24 h) or *Not a problem* (ignored from now on).
+- **Updates you approve.** Agents update one server at a time, the entry last, and go back to
+  the previous version by themselves if the new one can't start or connect. A build that isn't
+  signed with the release key waits for an admin's passkey approval, which each server checks itself.
 - **Emergency exit.** One-time recovery codes, daily automatic backups, `douve-hub backup/restore`,
   and a [recovery guide](docs/recovery.md) — because closing SSH only makes sense if you can always
   get back in.
@@ -42,16 +45,27 @@ And the everyday parts:
   *Publish* and it becomes `https://app.your-domain` behind your login.
 - **Servers behind NAT, no port forwarding.** Every server's agent dials out to the entry over 443,
   so only the one server with a public IP needs ports 80/443 open. On a home server Douve can open
-  80/443 on your router for you (UPnP / NAT-PMP), tells you when you're behind carrier NAT, and on
-  cloud VMs shows where to open the provider's firewall.
+  80/443 on your router for you (UPnP / NAT-PMP, an optional feature), tells you when you're behind
+  carrier NAT, and on cloud VMs shows where to open the provider's firewall.
 - **Monitoring:** CPU, memory, disk, network, failed systemd units, containers, WireGuard peers,
   service health checks, Telegram alerts.
-- **Home dashboard** with app icons (a Homepage-style start page).
+- **App and server data backups** to another of your servers, encrypted so the server that stores
+  them (and the Hub) can't read them, with restore from the web UI behind a passkey signature.
+- **Terminal extras:** tabs and side-by-side, reconnect after a dropped connection, search,
+  clipboard (including copy from tmux/vim), drag-and-drop file upload, session recordings.
+- **`douve ssh` from your own terminal (off by default, new):** `douve ssh account@server` without opening port 22,
+  approved per connection with a passkey in the browser; the host key is pinned on your computer.
+- **Remote desktop (off by default, new):** a per-account virtual desktop (Xvnc) in the browser for
+  servers that run graphical programs — no VNC port or password, opened with a passkey like the
+  terminal. VNC-level quality; see [docs/desktop.md](docs/desktop.md) for what it does and doesn't do.
+- **One page per app:** its containers, services, secrets, backups, and the commands to read its logs
+  or restart it on the server. Docker compose, Podman compose and Podman Quadlet (root or per account).
+- **Home** shows what needs a look (alerts, security issues, updates to approve) and the apps you can open.
+- **No domain? Tailscale mode:** zero public ports, sign-in with your Tailscale identity.
 - **Internal or public, per app.** Register your phone and laptop with a QR code (WireGuard, run by
   Douve itself): while connected, apps marked *internal* open at their usual address with no sign-in
   page, and they don't exist on the internet. Flip one switch to publish an app when it's ready.
-- **No domain? Tailscale mode:** zero public ports, sign-in with your Tailscale identity.
-- **Small:** two static binaries (Hub ≈ 12 MB, Agent ≈ 9 MB), SQLite, no Docker required.
+- **Small:** two static binaries (Hub ≈ 15 MB, Agent ≈ 13 MB), SQLite, no Docker required.
   Runs on a 1 GB VM. English and Korean UI.
 
 <p align="center">
@@ -107,7 +121,7 @@ nothing and takes its settings from the Hub. Non-interactive install:
         ▲ every agent keeps one outbound WebSocket to the Hub (Ed25519 identity)
 ```
 
-- **Hub** (C++20 / Drogon): web UI, API, passkey/WebAuthn login, sessions, audit log, alerts.
+- **Hub** (Go, one static binary): web UI, API, passkey/WebAuthn login, sessions, audit log, alerts.
 - **Agent** (Go): runs on each server; collects metrics and security events, runs the web terminal,
   and on the entry server acts as the HTTPS reverse proxy. Updates itself from the Hub.
 - If the Hub goes down, public apps keep working from the entry's saved routing table;
@@ -139,21 +153,22 @@ through Douve. If you need deep metrics, keep your monitoring stack; Douve aims 
 
 ## Building from source
 
-Requirements (Ubuntu 26.04): `build-essential cmake ninja-build pkg-config golang-go libcbor-dev
-libdrogon-dev libssl-dev libsqlite3-dev libcurl4-openssl-dev libjsoncpp-dev uuid-dev zlib1g-dev`
-(plus the Drogon dependencies `libpq-dev libmariadb-dev libhiredis-dev libyaml-cpp-dev
-libc-ares-dev libbrotli-dev`).
+Requirements: Go (see `go.mod`). Everything builds with `CGO_ENABLED=0`; the binaries are static
+and run on any Linux (amd64/arm64).
 
 ```sh
-make test        # Hub + agent unit tests
+make test        # unit tests (Hub, agent, shared packages)
 make e2e         # end-to-end tests (fake Google, real Chromium passkeys, agents, edge, tunnel)
-make hub         # build/hub/douve-hub
+make hub         # build/douve-hub
 make agent       # dist/douve-agent-linux-{amd64,arm64}
-make hub-static  # portable static Hub (Docker, Alpine/musl)
+make package     # release binaries + .deb packages (dist/, dist/pkg/)
+make fuzz        # Go fuzzing (FUZZTIME=60 seconds per target)
 ```
 
-Layout: `hub/` C++ Hub · `agent/` Go agent · `web/` web UI (embedded in the Hub) ·
-`deploy/` install scripts · `docs/` design notes · `tests/e2e/` end-to-end tests.
+Layout: `cmd/` programs (`douve-hub`, `douve-agent`, `douve-sign`) · `internal/hub/` Hub ·
+`internal/agent/` agent · `internal/{webauthn,termauth,vault,sign,actions}` shared by both ·
+`web/` web UI (embedded in the Hub) · `deploy/` install scripts · `docs/` design notes ·
+`tests/e2e/` end-to-end tests.
 
 ## License
 

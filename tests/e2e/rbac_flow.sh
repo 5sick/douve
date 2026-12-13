@@ -4,7 +4,7 @@
 # 사용: tests/e2e/rbac_flow.sh [douve-hub 경로]
 set -u
 export DOUVE_LANG=ko
-HUB=${1:-build/hub/douve-hub}
+HUB=${1:-build/douve-hub}
 HP=18870
 BASE="http://localhost:$HP"
 DIR=$(mktemp -d); trap 'kill $(jobs -p) 2>/dev/null; rm -rf "$DIR"' EXIT
@@ -48,11 +48,15 @@ sqlite3 "$DIR/hub.db" "INSERT INTO user_grants VALUES (3, 'service', $S1)"
 
 # 경로별 역할 (표에 없는 경로는 관리자 전용)
 f0=$FAIL
-for p in /api/settings /api/channels /api/users /api/security /api/terminal/recordings; do
+for p in /api/settings /api/channels /api/users /api/security; do
     [ "$(get $OP $p)" = 403 ] && [ "$(get $AP $p)" = 403 ] && [ "$(get $A $p)" = 200 ] \
         || bad "관리자 전용 $p (op $(get $OP $p) app $(get $AP $p) admin $(get $A $p))"
 done
-[ $FAIL = $f0 ] && ok "설정·알림·사용자·보안·녹화는 관리자만"
+[ $FAIL = $f0 ] && ok "설정·알림·사용자·보안은 관리자만"
+# 녹화: 운영자는 자기가 연 것만 (서버가 거름 — 단위 시험 TestRecordingAccess), 앱 사용자는 못 봄, 지우기는 관리자만
+[ "$(get $OP /api/terminal/recordings)" = 200 ] && [ "$(get $AP /api/terminal/recordings)" = 403 ] \
+    && [ "$(code $OP /api/terminal/recordings/delete '{"names":["x.cast"]}')" = 403 ] \
+    && ok "녹화: 운영자는 자기 것만 보기, 지우기는 관리자만" || bad "녹화 권한"
 [ "$(code $OP /api/nodes/delete '{"id":1}')" = 403 ] && [ "$(code $OP /api/invites/create '{"email":"x@example.com"}')" = 403 ] \
     && ok "운영자: 서버 삭제·초대 불가" || bad "운영자 쓰기 권한"
 [ "$(get $AP /api/nodes)" = 403 ] && [ "$(get $AP /api/services)" = 403 ] && [ "$(get $AP /api/nodes/1)" = 403 ] \
@@ -132,8 +136,10 @@ db.execute("INSERT INTO sessions VALUES (?, 4, 'passkey', ?, ?, ?, ?, ?, '', '',
 db.commit()
 PY
     out=$(cd "$(dirname "$0")/browser" && BASE=$BASE ADMIN=$A OP=$OP APP=rbac-app2-session-0123456789abcdef SHOT=${SHOT:-} node rbac_flow.mjs 2>&1)
+    rc=$?
     echo "$out" | grep -E '^  (ok|FAIL)'
     PASS=$((PASS + $(echo "$out" | grep -c '^  ok'))); FAIL=$((FAIL + $(echo "$out" | grep -c '^  FAIL')))
+    [ "$rc" = 0 ] || { echo "  FAIL 브라우저 시험 종료 코드 $rc (위 실패 또는 중간에 끝남)"; FAIL=$((FAIL+1)); }
     echo "$out" | grep -qE '^  (ok|FAIL)' || bad "브라우저 시험 실행 ($out)"
 fi
 

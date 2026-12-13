@@ -4,7 +4,7 @@
 # 사용: tests/e2e/checkup_flow.sh [douve-hub 경로] [dist 디렉터리]
 set -u
 export DOUVE_LANG=ko
-HUB=$(realpath "${1:-build/hub/douve-hub}")
+HUB=$(realpath "${1:-build/douve-hub}")
 DIST=$(cd "${2:-dist}" && pwd)
 AGENT="$DIST/douve-agent-linux-$(uname -m | sed 's/x86_64/amd64/; s/aarch64/arm64/')"
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -35,6 +35,14 @@ SH
 cat > "$DIR/bin/apt-get" <<SH
 #!/bin/sh
 touch "$R/state/uu"; echo "\$@" >> "$R/state/apt.log"
+SH
+# 가짜 nft: 규칙 파일이 있으면 표가 있는 것으로
+cat > "$DIR/bin/nft" <<SH
+#!/bin/sh
+case "\$1 \$2" in
+"list table") [ -f "$R/etc/douve-agent/ssh-scope.nft" ] && { echo "table inet douve_ssh {"; exit 0; }; echo "Error: No such file or directory"; exit 1;;
+esac
+exit 0
 SH
 cat > "$DIR/bin/systemctl" <<'SH'
 #!/bin/sh
@@ -85,7 +93,7 @@ echo "[checkup_flow]"
 A="$DIR/agent"
 TOKEN=$("$HUB" join-token --config "$DIR/hub.json" --name box1 2>/dev/null | awk '{print $NF}')
 "$AGENT" join --dir "$A" --hub "http://127.0.0.1:$HP" --token "$TOKEN" >/dev/null 2>&1 || bad "join"
-PATH="$DIR/bin:$PATH" DOUVE_TEST_CHECKUP_ROOT="$R" STATE_DIRECTORY="$DIR/state" "$AGENT" run --dir "$A" >"$DIR/agent.log" 2>&1 &
+PATH="$DIR/bin:$PATH" DOUVE_TEST_CHECKUP_ROOT="$R" DOUVE_TEST_SSH_NETS="10.200.0.0/24" STATE_DIRECTORY="$DIR/state" "$AGENT" run --dir "$A" >"$DIR/agent.log" 2>&1 &
 for _ in $(seq 50); do grep -q "Hub 접속 완료" "$DIR/agent.log" && break; sleep 0.1; done
 for _ in $(seq 50); do grep -q "터미널 신뢰 목록 갱신" "$DIR/agent.log" && break; sleep 0.1; done
 
@@ -121,6 +129,19 @@ grep -qs 'Unattended-Upgrade "1"' "$R/etc/apt/apt.conf.d/20auto-upgrades" && ok 
 
 ev=$(sqlite3 "$DIR/hub.db" "SELECT group_concat(event, ',') FROM (SELECT event FROM audit_log WHERE event LIKE 'checkup%' ORDER BY id)")
 case "$ev" in checkup_fix_requested,checkup_fixed,checkup_fix_requested,checkup_fixed) ok "감사 로그 ($ev)" ;; *) bad "감사 로그 ($ev)";; esac
+
+# SSH 접속 범위: 어디서나 → 내부망만 → 다시 어디서나 (바꿀 때마다 패스키 서명)
+[ "$(status_of ssh_scope)" = "info fixable" ] && ok "SSH 접속 범위: 어디서나, 바꿀 수 있음" || bad "ssh_scope ($(status_of ssh_scope))"
+st=$(fix ssh_scope_internal)
+case "$st" in *'"ok":true'*'10.200.0.0/24'*|*'10.200.0.0/24'*'"ok":true'*) ok "내부망만으로 (서명 확인 후)" ;; *) bad "내부망만 ($st)";; esac
+grep -q 'ip saddr { 10.200.0.0/24 } accept' "$R/etc/douve-agent/ssh-scope.nft" && grep -q 'tcp dport { 22 } drop' "$R/etc/douve-agent/ssh-scope.nft" \
+    && ok "nftables 규칙 (내부망 허용, 나머지 22번 차단)" || bad "규칙 파일"
+grep -q 'ExecStart=.*nft -f /etc/douve-agent/ssh-scope.nft' "$R/etc/systemd/system/douve-ssh-scope.service" && ok "부팅 때 다시 적용하는 유닛" || bad "유닛"
+for _ in $(seq 50); do [ "$(status_of ssh_scope)" = "ok fixable" ] && break; sleep 0.1; done
+[ "$(status_of ssh_scope)" = "ok fixable" ] && ok "다시 점검 → 내부망에서만" || bad "점검 ($(status_of ssh_scope))"
+st=$(fix ssh_scope_any)
+case "$st" in *'"ok":true'*) ok "어디서나로 되돌림" ;; *) bad "되돌리기 ($st)";; esac
+[ ! -f "$R/etc/douve-agent/ssh-scope.nft" ] && [ ! -f "$R/etc/systemd/system/douve-ssh-scope.service" ] && ok "규칙·유닛 지움" || bad "남은 파일"
 
 echo "$PASS passed, $FAIL failed"
 [ "$FAIL" = 0 ]

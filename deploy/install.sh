@@ -22,7 +22,10 @@ aarch64 | arm64) arch=arm64 ;;
 	;;
 esac
 command -v curl >/dev/null 2>&1 || {
-	echo "$(t "curl이 필요합니다" "curl is required")" >&2
+	{
+		t "curl이 필요합니다" "curl is required"
+		echo
+	} >&2
 	exit 1
 }
 

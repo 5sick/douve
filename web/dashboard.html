@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <script src="/static/i18n-en.js"></script>
 <script src="/static/i18n.js"></script>
+<script src="/static/theme.js"></script>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Douve</title>
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
@@ -14,7 +15,8 @@
 <link rel="stylesheet" href="/static/style.css">
 <script src="/static/icons.js" defer></script>
 <script src="/static/app.js" defer></script>
-<script src="/static/dashboard.js" defer></script>
+<script src="/static/ui.js" defer></script>
+<script src="/static/servers.js" defer></script>
 </head>
 <body data-page="dashboard" data-shell="servers">
 <main class="wide">
@@ -28,8 +30,28 @@
     </div>
   </header>
 
+  <div id="recent-terms" class="recent-terms" hidden></div>
   <div id="alerts" class="alerts" hidden></div>
+  <details id="mutes-box" class="more" hidden>
+    <summary id="mutes-title"></summary>
+    <ul class="list" id="mutes"></ul>
+  </details>
+
+  <dialog id="mute-dialog">
+    <div class="stack">
+      <h2>알림 끄기</h2>
+      <div class="meta" id="mute-what" data-no-i18n></div>
+      <button type="button" class="mute-choice" data-mode="paused"><strong>일부러 꺼 둠</strong>
+        <span class="meta">일부러 멈춘 서비스·앱. 다시 정상이 되면 저절로 풀리고, 그 뒤 문제가 생기면 다시 알립니다.</span></button>
+      <button type="button" class="mute-choice" data-mode="day"><strong>24시간 끄기</strong>
+        <span class="meta">점검·작업 중일 때. 24시간 뒤 다시 알립니다.</span></button>
+      <button type="button" class="mute-choice" data-mode="forever"><strong>계속 끄기</strong>
+        <span class="meta">이 서버에서 신경 쓰지 않아도 되는 것 (예: 클라우드 VM의 펌웨어 업데이트). 직접 다시 켤 때까지.</span></button>
+      <div class="row end"><button type="button" id="mute-cancel">취소</button></div>
+    </div>
+  </dialog>
   <div id="trust-banner" class="banner stack" hidden></div>
+  <div id="release-banner" class="banner stack" hidden></div>
   <div id="nodes" class="grid"></div>
   <div id="empty" class="card empty" hidden>
     <h2>아직 등록된 서버가 없습니다</h2>

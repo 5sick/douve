@@ -5,7 +5,7 @@
 # 사용: tests/e2e/terminal_flow.sh [douve-hub 경로] [dist 디렉터리]
 set -u
 export DOUVE_LANG=ko # CLI 출력 언어 고정 (영어 확인은 따로)
-HUB=$(realpath "${1:-build/hub/douve-hub}")
+HUB=$(realpath "${1:-build/douve-hub}")
 DIST=$(cd "${2:-dist}" && pwd)
 AGENT="$DIST/douve-agent-linux-$(uname -m | sed 's/x86_64/amd64/; s/aarch64/arm64/')"
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -54,7 +54,7 @@ case "$out" in *error*) ok "허용되지 않은 계정(root) 거부" ;; *) bad "
 out=$(curl -s -X POST -H "Cookie: douve_session=$FRESH" -H 'Content-Type: application/json' -d "{\"node_id\":1,\"user\":\"$ME\"}" "$BASE/api/terminal/options")
 case "$out" in *error*) ok "Origin 없는 요청 거부(CSRF)" ;; *) bad "CSRF ($out)";; esac
 
-cd "$HERE/browser" && BASE=$BASE SESSION=$FRESH NODE=1 ME=$ME DB="$DIR/db/hub.db" TMPD="$DIR" node terminal_flow.mjs
+cd "$HERE/browser" && BASE=$BASE SESSION=$FRESH NODE=1 ME=$ME DB="$DIR/db/hub.db" TMPD="$DIR" SHOT=${SHOT:-} node terminal_flow.mjs
 rc=$?; cd - >/dev/null
 [ $rc = 0 ] && ok "브라우저 터미널 흐름 (위 항목)" || bad "브라우저 터미널 흐름"
 

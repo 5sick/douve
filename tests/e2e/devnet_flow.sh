@@ -5,7 +5,7 @@
 # 사용: tests/e2e/devnet_flow.sh [douve-hub 경로] [dist 디렉터리]
 set -u
 export DOUVE_LANG=ko
-HUB=$(realpath "${1:-build/hub/douve-hub}")
+HUB=$(realpath "${1:-build/douve-hub}")
 DIST=$(cd "${2:-dist}" && pwd)
 AGENT="$DIST/douve-agent-linux-$(uname -m | sed 's/x86_64/amd64/; s/aarch64/arm64/')"
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -20,7 +20,7 @@ ss -lun | grep -q ":$WP " && { echo "UDP $WP 사용 중"; exit 1; }
 
 # 시험 기기: CI는 미리 빌드한 것(PROBE), 아니면 여기서 빌드
 if [ -n "${PROBE:-}" ]; then cp "$PROBE" "$DIR/probe" && chmod +x "$DIR/probe"
-else (cd "$HERE/../../agent" && go build -o "$DIR/probe" ./internal/devnet/probe) || { echo "probe 빌드 실패"; exit 1; }; fi
+else (cd "$HERE/../.." && go build -o "$DIR/probe" ./internal/agent/devnet/probe) || { echo "probe 빌드 실패"; exit 1; }; fi
 
 cat > "$DIR/up.py" <<'PY'
 import json, sys

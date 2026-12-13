@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright';
 
 const here = dirname(fileURLToPath(import.meta.url));
-const hubBin = resolve(process.argv[2] || join(here, '../../../build/hub/douve-hub'));
+const hubBin = resolve(process.argv[2] || join(here, '../../../build/douve-hub'));
 const dir = mkdtempSync(join(tmpdir(), 'douve-e2e-'));
 const db = join(dir, 'hub.db');
 const BASE = 'http://localhost:18900';
@@ -40,6 +40,12 @@ for (const port of [18900, 18901]) {
 procs.push(spawn('python3', [join(here, '../mock_google.py'), '18901'], { stdio: 'ignore', env: { ...process.env, MOCK_EMAIL: 'test@example.com' } }));
 procs.push(spawn(hubBin, ['--config', join(dir, 'hub.json')], { stdio: 'ignore' }));
 await sleep(1200);
+// 가짜 Google 서버가 안 뜨면(대개 PyJWT·cryptography 없음) 로그인 단계에서 시간 초과로만 보이므로 여기서 알린다
+if (!execFileSync('ss', ['-Htln', 'sport = :18901']).toString().trim()) {
+  console.error('가짜 Google 서버(mock_google.py)가 뜨지 않았습니다. python3에 PyJWT·cryptography가 있는지 확인하세요.');
+  for (const p of procs) p.kill();
+  process.exit(2);
+}
 
 let browser;
 try {

@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<script src="/static/i18n-en.js"></script>
+<script src="/static/i18n.js"></script>
+<script src="/static/theme.js"></script>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Douve 앱</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="icon" href="/favicon.ico" sizes="32x32">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<link rel="manifest" href="/manifest.webmanifest">
+<meta name="theme-color" content="#0c1424">
+<link rel="stylesheet" href="/static/style.css">
+<script src="/static/icons.js" defer></script>
+<script src="/static/app.js" defer></script>
+<script src="/static/ui.js" defer></script>
+<script src="/static/apps.js" defer></script>
+</head>
+<body data-page="apps" data-shell="apps">
+<main class="wide">
+  <div id="list-view">
+  <header class="top">
+    <div>
+      <h1>앱</h1>
+      <div class="meta" id="summary">불러오는 중…</div>
+    </div>
+    <div class="actions">
+      <button id="open-help" class="small">도움말</button>
+      <button id="add-secret" class="primary small">값 추가</button>
+    </div>
+  </header>
+
+  <div id="apps" class="stack"></div>
+
+  <div class="row app-section-head"><h2>보관함</h2></div>
+  <p class="meta">값은 그 서버만 풀 수 있게 암호화되어 있습니다. compose 파일에는 douve:이름으로 씁니다.</p>
+  <div id="vault" class="stack"></div>
+  </div>
+
+  <div id="app-view" hidden>
+    <a href="/apps" class="back" id="app-back">← 앱 목록</a>
+    <header class="top">
+      <div>
+        <h1 id="app-name" data-no-i18n></h1>
+        <div class="meta" id="app-meta"></div>
+      </div>
+    </header>
+    <section class="stack">
+      <h2>상태</h2>
+      <div id="app-state" class="card stack"></div>
+    </section>
+    <section class="stack">
+      <div class="row app-section-head"><h2>서비스</h2><a id="app-add-address" class="btn small icon-link" title="서비스 추가" aria-label="서비스 추가"></a></div>
+      <div id="app-addresses" class="card stack"></div>
+    </section>
+    <section class="stack">
+      <h2>비밀값</h2>
+      <div id="app-secrets" class="card stack"></div>
+    </section>
+    <section class="stack">
+      <div class="row app-section-head"><h2>백업</h2><a id="app-add-backup" class="btn small icon-link" title="백업 추가" aria-label="백업 추가"></a></div>
+      <div id="app-backups" class="card stack"></div>
+    </section>
+    <section class="stack">
+      <div class="row app-section-head"><h2>서버에서 직접</h2><a id="app-terminal" class="btn small icon-link" target="_blank" rel="noopener" title="터미널 열기" aria-label="터미널 열기"></a></div>
+      <p class="meta">로그·재시작은 그 서버 터미널에서 합니다. Douve는 로그를 Hub로 가져오지 않습니다.</p>
+      <div id="app-commands" class="card stack"></div>
+    </section>
+  </div>
+
+  <dialog id="secret-dialog">
+    <form method="dialog" class="stack" id="secret-form">
+      <h2 id="secret-title">값 추가</h2>
+      <label class="field">서버
+        <select id="secret-node"></select>
+      </label>
+      <label class="field">이름
+        <input id="secret-name" list="secret-suggest" maxlength="64" placeholder="예: openrouter.api_key" autocomplete="off" required>
+        <datalist id="secret-suggest"></datalist>
+      </label>
+      <div id="secret-suggest-chips" class="chips"></div>
+      <label class="field">값
+        <textarea id="secret-value" rows="2" autocomplete="off" spellcheck="false" required></textarea>
+      </label>
+      <div class="row end"><button type="button" class="small" id="secret-generate">무작위 값 만들기</button></div>
+      <div class="usage-box">
+        <div class="meta">compose 파일이나 .env에 이렇게 쓰세요</div>
+        <div class="row"><code id="secret-usage" data-no-i18n></code><button type="button" class="small" id="secret-usage-copy">복사</button></div>
+        <div class="meta">값의 일부로 넣을 때 (URL 안의 비밀번호 등)</div>
+        <div class="row"><code id="secret-usage-embed" data-no-i18n></code><button type="button" class="small" id="secret-usage-embed-copy">복사</button></div>
+      </div>
+      <label class="field">메모 (선택)
+        <input id="secret-note" maxlength="200" placeholder="예: 10월 재발급" autocomplete="off">
+      </label>
+      <div class="row">
+        <button type="button" id="secret-cancel">취소</button>
+        <button type="submit" class="primary" id="secret-save">저장</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="reveal-dialog">
+    <div class="stack">
+      <h2 id="reveal-title"></h2>
+      <textarea id="reveal-value" rows="3" readonly spellcheck="false" data-no-i18n></textarea>
+      <div class="meta">30초 뒤 자동으로 닫힙니다.</div>
+      <div class="row">
+        <button type="button" id="reveal-copy">복사</button>
+        <button type="button" class="primary" id="reveal-close">닫기</button>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog id="help-dialog">
+    <div class="stack help">
+      <h2>앱·보관함 도움말</h2>
+      <h3>이렇게 씁니다</h3>
+      <ol>
+        <li><strong>찾기</strong> — 서버의 docker compose 앱에서 평문 비밀번호·API 키를 찾습니다 (6시간마다, "다시 찾기"로 바로).</li>
+        <li><strong>보관함으로 옮기기</strong> — 값은 그 서버만 풀 수 있게 암호화해 보관하고, 파일에는 douve:이름만 남깁니다.</li>
+        <li><strong>다시 배포</strong> — Douve가 값을 채워 docker compose up -d를 실행합니다.</li>
+      </ol>
+      <p class="meta">Podman도 됩니다 (root, podman.socket을 켠 서버). 그 앱은 podman compose로 부르며, compose 공급자로 docker-compose가 있어야 합니다.</p>
+      <h3>직접 쓸 때 (예시)</h3>
+      <p class="meta">값을 "값 추가"로 넣고, compose 파일에 이름을 적은 뒤 다시 배포합니다.</p>
+      <pre data-no-i18n>services:
+  app:
+    environment:
+      OPENROUTER_API_KEY: douve:openrouter.api_key
+      DATABASE_URL: "postgres://app:{{douve:app.db_password}}@db/app"</pre>
+      <p class="meta">값 전체는 douve:이름, 값의 일부는 {{douve:이름}}으로 씁니다. URL 안의 비밀번호는 찾기·옮기기가 자동으로 이 모양으로 바꿉니다 ({{로 시작하는 값은 따옴표로 감싸세요).</p>
+      <p class="meta">서버 터미널에서는 sudo douve-agent deploy 앱이름 으로도 배포할 수 있습니다.</p>
+      <h3>표시의 뜻</h3>
+      <ul class="legend">
+        <li><span class="tag sev-crit">평문</span> 파일에 값이 그대로 적혀 있습니다. 옮기면 사라집니다.</li>
+        <li><span class="tag">보관함 값</span> 파일에는 douve:이름 (또는 값 안에 {{douve:이름}})만 있고, 배포 때 값이 채워집니다.</li>
+        <li><span class="tag sev-crit">보관함에 없음</span> 앱이 쓰는 이름인데 값이 없습니다. 같은 이름으로 추가하세요.</li>
+        <li><span class="tag sev-warn">평문 사본</span> 같은 값이 다른 파일(.bak 등)에 남아 있습니다. 직접 지우세요.</li>
+        <li><span class="tag sev-warn">서비스마다 값이 다름</span> 같은 변수의 값이 서비스마다 달라 하나로 옮길 수 없습니다.</li>
+      </ul>
+      <h3>알아 둘 것</h3>
+      <ul>
+        <li>옮긴 앱을 그냥 docker compose up 하면 값 대신 douve:이름이 들어갑니다. 그러면 Douve가 알림을 보냅니다.</li>
+        <li>옮기기·배포·값 보기는 패스키로 승인하면 서버가 서명을 직접 확인한 뒤 실행합니다.</li>
+        <li>막아 주는 것: 설정 파일·Git·노트·백업에 평문이 퍼지는 것. 못 막는 것: 그 서버의 root 권한.</li>
+      </ul>
+      <div class="row end"><button type="button" class="primary" id="help-close">닫기</button></div>
+    </div>
+  </dialog>
+
+  <p id="msg" class="msg" role="status"></p>
+</main>
+</body>
+</html>

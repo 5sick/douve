@@ -1,6 +1,6 @@
 name: release
 
-# v로 시작하는 태그를 푸시하면 Hub(정적)·Agent 바이너리를 빌드해 GitHub Release로 올린다.
+# v로 시작하는 태그를 푸시하면 Hub·Agent 바이너리와 .deb 패키지를 빌드해 GitHub Release로 올린다.
 on:
   push:
     tags: ['v*']
@@ -10,30 +10,8 @@ permissions:
   contents: write
 
 jobs:
-  hub:
+  build:
     # 공개 저장소에서만 (개발 저장소에는 서명 키가 없다)
-    if: github.repository == '5sick/douve'
-    strategy:
-      matrix:
-        include:
-          - runner: ubuntu-24.04
-            arch: amd64
-          - runner: ubuntu-24.04-arm
-            arch: arm64
-    runs-on: ${{ matrix.runner }}
-    steps:
-      - uses: actions/checkout@v4
-      - name: 정적 douve-hub 빌드 (Alpine/musl)
-        run: docker build -f packaging/hub-static/Dockerfile --build-arg VERSION=${GITHUB_REF_NAME} -o type=local,dest=out .
-      - run: file out/douve-hub-linux-${{ matrix.arch }} && out/douve-hub-linux-${{ matrix.arch }} --version
-      - uses: actions/upload-artifact@v4
-        with:
-          name: hub-${{ matrix.arch }}
-          path: |
-            out/douve-hub-linux-${{ matrix.arch }}
-            out/THIRD_PARTY_LICENSES-hub.txt
-
-  agent:
     if: github.repository == '5sick/douve'
     runs-on: ubuntu-24.04
     steps:
@@ -42,38 +20,50 @@ jobs:
           fetch-depth: 0
       - uses: actions/setup-go@v5
         with:
-          go-version-file: agent/go.mod
-      - run: make agent
+          go-version-file: go.mod
+      - name: Hub(정적, amd64·arm64)·Agent·명령줄 도구 빌드
+        run: make hub hub-release agent cli
+      - run: file dist/douve-hub-linux-* && dist/douve-hub-linux-amd64 --version
       - uses: actions/upload-artifact@v4
         with:
-          name: agent
-          path: dist/
+          name: build
+          path: |
+            dist/
+            build/douve-hub
 
   release:
-    needs: [hub, agent]
+    needs: build
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
-          path: art
+          name: build
+          path: .
+      - run: chmod +x dist/douve-* build/douve-hub
+      - name: Agent 배포 파일 서명 (.deb 안의 Agent 자동 업데이트용 — Agent는 서명 없는 업데이트를 받지 않는다)
+        env:
+          DOUVE_SIGNING_KEY: ${{ secrets.DOUVE_SIGNING_KEY }}
+        run: |
+          test -n "$DOUVE_SIGNING_KEY" || { echo "DOUVE_SIGNING_KEY 비밀값이 없습니다"; exit 1; }
+          dist/douve-sign sign - dist/SHA256SUMS "${GITHUB_REF_NAME}"
+      - name: .deb 패키지 (amd64·arm64)
+        run: scripts/package-deb.sh
       - name: 산출물 정리·체크섬
         run: |
           mkdir rel
-          cp art/hub-amd64/douve-hub-linux-amd64 art/hub-arm64/douve-hub-linux-arm64 rel/
-          cp art/hub-amd64/THIRD_PARTY_LICENSES-hub.txt rel/  # 두 아키텍처가 같은 내용
-          cp art/agent/douve-agent-linux-* art/agent/VERSION art/agent/THIRD_PARTY_LICENSES-agent.txt rel/
+          cp dist/douve-hub-linux-amd64 dist/douve-hub-linux-arm64 dist/THIRD_PARTY_LICENSES-hub.txt rel/
+          cp dist/douve-agent-linux-* dist/VERSION dist/THIRD_PARTY_LICENSES-agent.txt rel/
+          cp dist/pkg/*.deb rel/
+          cp dist/cli/douve-linux-* dist/cli/douve-darwin-* dist/cli/douve-windows-* rel/  # 명령줄 도구 (douve login·ssh)
           cp LICENSE rel/LICENSE.txt
-          cp deploy/install.sh rel/install.sh 2>/dev/null || true
-          chmod +x rel/douve-*
+          cp deploy/install.sh rel/install.sh
           cd rel && sha256sum douve-* > SHA256SUMS && cat SHA256SUMS
       - name: 릴리스 서명 (minisign 호환, Agent·설치기가 확인)
         env:
           DOUVE_SIGNING_KEY: ${{ secrets.DOUVE_SIGNING_KEY }}
         run: |
-          test -n "$DOUVE_SIGNING_KEY" || { echo "DOUVE_SIGNING_KEY 비밀값이 없습니다"; exit 1; }
-          chmod +x art/agent/douve-sign
-          art/agent/douve-sign sign - rel/SHA256SUMS "${GITHUB_REF_NAME}"
+          dist/douve-sign sign - rel/SHA256SUMS "${GITHUB_REF_NAME}"
           cat rel/SHA256SUMS.minisig
       - name: GitHub Release
         env:

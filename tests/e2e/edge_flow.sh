@@ -4,7 +4,7 @@
 # 사용: tests/e2e/edge_flow.sh [douve-hub 경로] [dist 디렉터리]
 set -u
 export DOUVE_LANG=ko # CLI 출력 언어 고정 (영어 확인은 따로)
-HUB=${1:-build/hub/douve-hub}
+HUB=${1:-build/douve-hub}
 DIST=$(cd "${2:-dist}" && pwd)
 AGENT="$DIST/douve-agent-linux-$(uname -m | sed 's/x86_64/amd64/; s/aarch64/arm64/')"
 HP=18840; EP=18841; UP=18842; AP=18843; NP=18844
@@ -136,14 +136,18 @@ assert all(x["port"]!=22 for x in d["apps"])' 2>"$DIR/apps.err" \
     && ok "실행 중인 앱 API (공개 여부 표시)" || bad "앱 API ($(cat "$DIR/apps.err") $apps)"
 if [ -d "$(dirname "$0")/browser/node_modules" ]; then
     out=$(cd "$(dirname "$0")/browser" && BASE=$BASE SESSION=$SESSION APP_PORT=$AP SHOT=${SHOT:-} node apps_flow.mjs 2>&1)
+    rc=$?
     echo "$out"
     PASS=$((PASS + $(grep -c '^  ok' <<<"$out"))); FAIL=$((FAIL + $(grep -c '^  FAIL' <<<"$out")))
+    [ "$rc" = 0 ] || { echo "  FAIL 브라우저 시험 종료 코드 $rc (위 실패 또는 중간에 끝남)"; FAIL=$((FAIL+1)); }
     # 처리한 보안 이슈·열린 이슈도 영어로 보이는지 (화면에 문구가 생기도록 하나씩)
     sqlite3 "$DIR/hub.db" "INSERT OR IGNORE INTO security_issues VALUES ('t|1|a',1,'sudo','warn','sudo: bob → root: /usr/bin/id',1,1,2,'acked',1,1,NULL),
         ('t|1|b',1,'ssh_login','warn','SSH 로그인: bob (192.0.2.1, publickey)',1,1,1,'open',NULL,NULL,NULL)"
     out=$(cd "$(dirname "$0")/browser" && BASE=$BASE SESSION=$SESSION node i18n_flow.mjs 2>&1)
+    rc=$?
     echo "$out"
     PASS=$((PASS + $(grep -c '^  ok' <<<"$out"))); FAIL=$((FAIL + $(grep -c '^  FAIL' <<<"$out")))
+    [ "$rc" = 0 ] || { echo "  FAIL 브라우저 시험 종료 코드 $rc (위 실패 또는 중간에 끝남)"; FAIL=$((FAIL+1)); }
 fi
 
 out=$(post /api/services/update '{"id":1,"auth":"public"}')
@@ -178,7 +182,11 @@ out=$($X expose $UP --name exp2 2>&1)
 case "$out" in *"꺼져 있습니다"*) ok "설정에서 끄면 노드 공개 거부" ;; *) bad "설정 끄기 ($out)";; esac
 grep -q "service_exposed" <<<"$(sqlite3 "$DIR/hub.db" "SELECT group_concat(event) FROM audit_log")" && ok "공개 감사 로그" || bad "감사 로그"
 
-# 공유기 포트 자동 열기: 켜면 입구 노드가 공유기(가짜 NAT-PMP)에 80/443을 요청하고 결과를 보고
+# 공유기 포트 자동 열기: "켜는 기능"이 꺼져 있으면(기본) 거절, 켜면 입구 노드가 공유기(가짜 NAT-PMP)에 80/443을 요청하고 결과를 보고
+out=$(post /api/nodes/portforward '{"id":1,"on":true}')
+case "$out" in *"꺼져 있습니다"*) ok "켜는 기능이 꺼져 있으면 공유기 포트 거절" ;; *) bad "기본 꺼짐 ($out)";; esac
+feat=$(curl -s -H "Cookie: $SESSION" "$BASE/api/settings" | python3 -c 'import json,sys; f=json.load(sys.stdin)["features"]; f["port_forward"]=True; print(json.dumps({"features":f}))')
+post /api/settings/save "$feat" >/dev/null
 out=$(post /api/nodes/portforward '{"id":1,"on":true}')
 for _ in $(seq 50); do [ "$(cat "$DIR/router" 2>/dev/null)" = "tcp/443 tcp/80" ] && break; sleep 0.1; done
 [ "$(cat "$DIR/router" 2>/dev/null)" = "tcp/443 tcp/80" ] && ok "공유기에 80·443 요청 (NAT-PMP)" || bad "공유기 포트 ($out / $(cat "$DIR/router" 2>/dev/null))"
@@ -193,6 +201,11 @@ post /api/nodes/portforward '{"id":1,"on":false}' >/dev/null
 for _ in $(seq 50); do [ -z "$(cat "$DIR/router")" ] && break; sleep 0.1; done
 [ -z "$(cat "$DIR/router")" ] && ok "끄면 공유기 포트 닫음" || bad "포트 닫기 ($(cat "$DIR/router"))"
 grep -q '"port_forward_on"\|port_forward_on' <<<"$(sqlite3 "$DIR/hub.db" "SELECT group_concat(event) FROM audit_log")" && ok "공유기 포트 감사 로그" || bad "감사 로그"
+post /api/nodes/portforward '{"id":1,"on":true}' >/dev/null
+for _ in $(seq 50); do [ "$(cat "$DIR/router" 2>/dev/null)" = "tcp/443 tcp/80" ] && break; sleep 0.1; done
+post /api/settings/save "$(sed 's/"port_forward": true/"port_forward": false/' <<<"$feat")" >/dev/null
+for _ in $(seq 50); do [ -z "$(cat "$DIR/router")" ] && break; sleep 0.1; done
+[ -z "$(cat "$DIR/router")" ] && ok "켜는 기능을 끄면 연 포트도 닫음" || bad "기능 끄기 ($(cat "$DIR/router"))"
 
 # Agent 터널: 입구가 아닌 두 번째 서버(home)의 서비스를 터널로만 연결 (직통 길이 없는 집 서버 가정)
 post /api/settings/save '{"agent_expose":true}' >/dev/null

@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<script src="/static/i18n-en.js"></script>
+<script src="/static/i18n.js"></script>
+<script src="/static/theme.js"></script>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Douve 설정</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="icon" href="/favicon.ico" sizes="32x32">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<link rel="manifest" href="/manifest.webmanifest">
+<meta name="theme-color" content="#0c1424">
+<link rel="stylesheet" href="/static/style.css">
+<script src="/static/icons.js" defer></script>
+<script src="/static/app.js" defer></script>
+<script src="/static/ui.js" defer></script>
+<script src="/static/people.js" defer></script>
+</head>
+<body data-page="people" data-shell="people">
+<main>
+  <header class="top">
+    <div>
+      <h1>사람</h1>
+      <div class="meta">누가 어느 서버와 앱에 들어올 수 있는지 정합니다.</div>
+    </div>
+  </header>
+
+  <h2>초대</h2>
+  <form class="card stack" id="invite-form">
+    <p class="meta">초대 링크를 연 사람은 패스키를 만들고 바로 이 Douve에 로그인합니다. 내 새 기기를 추가할 때도 쓸 수 있습니다
+      (이미 있는 사람의 역할은 바뀌지 않습니다). 링크는 24시간 동안 한 번만 쓸 수 있습니다.</p>
+    <label class="field">이메일 (사용자 이름으로 쓰임)
+      <input id="invite-email" type="email" required autocomplete="off" placeholder="name@example.com">
+    </label>
+    <label class="field">역할
+      <select id="invite-role">
+        <option value="app">일반 사용자 — 허락한 앱만 (서버 계정은 가입 뒤 "권한"에서)</option>
+        <option value="operator">운영자 — 허락한 서버 보기·터미널·서비스 관리</option>
+        <option value="admin">관리자 — 전부 (설정·사용자 포함)</option>
+      </select>
+    </label>
+    <div class="stack" id="invite-access"></div>
+    <div class="row end"><button class="primary" id="invite-create">초대 링크 만들기</button></div>
+    <div id="invite-result" class="stack" hidden>
+      <pre class="cmd" id="invite-link"></pre>
+      <div class="row end"><button type="button" class="small" id="invite-copy">복사</button></div>
+    </div>
+  </form>
+
+  <h2>사용자</h2>
+  <div class="card stack">
+    <p class="meta">역할과 권한은 바로 적용됩니다. 설정 파일(hub.json)의 allowed_emails에 있는 사람은 항상 관리자입니다.</p>
+    <ul class="list" id="users"></ul>
+  </div>
+
+  <p id="msg" class="msg" role="status"></p>
+</main>
+</body>
+</html>

@@ -29,24 +29,24 @@ try {
   await page.waitForURL(`${BASE}/`, { timeout: 5000 }).then(() => ok('앱 사용자: 설정 화면 → 홈으로'), () => bad(`설정 화면에 머묾 ${page.url()}`));
   await ctx.close();
 
-  // 운영자: 서버·서비스는 보이고 보안·설정은 안 보임
+  // 운영자: 서버·앱은 보이고 사람·설정은 안 보임
   ctx = await ctxFor(OP);
   page = await ctx.newPage();
   page.on('pageerror', (e) => errs.push(`op ${e}`));
   await page.goto(`${BASE}/dashboard`);
   await page.waitForTimeout(800);
   const opNav = await navLabels(page);
-  JSON.stringify(opNav) === JSON.stringify(['홈', '서버', '서비스', '계정']) ? ok('운영자 메뉴: 보안·설정 없음') : bad(`운영자 메뉴 ${opNav}`);
+  JSON.stringify(opNav) === JSON.stringify(['홈', '서버', '앱', '계정']) ? ok('운영자 메뉴: 사람·설정 없음') : bad(`운영자 메뉴 ${opNav}`);
   const cards = await page.$$eval('#nodes li, #nodes .node, [data-node-id]', (e) => e.length).catch(() => -1);
   const text = await page.textContent('body');
   text.includes('web1') && !text.includes('db1') ? ok('운영자 서버 화면: 허락된 서버만') : bad(`운영자 서버 화면 (${cards})`);
   await ctx.close();
 
-  // 관리자 설정: 사용자 목록과 권한 고르기 (영어 화면으로 번역도 확인)
+  // 관리자 사람 화면: 사용자 목록과 권한 고르기 (영어 화면으로 번역도 확인)
   ctx = await ctxFor(ADMIN, 'en-US');
   page = await ctx.newPage();
   page.on('pageerror', (e) => errs.push(`admin ${e}`));
-  await page.goto(`${BASE}/settings`);
+  await page.goto(`${BASE}/people`);
   await page.waitForTimeout(1000);
   const users = await page.$$eval('#users > li', (l) => l.length);
   users >= 3 ? ok(`관리자: 사용자 목록 ${users}명`) : bad(`사용자 목록 ${users}`);
@@ -66,7 +66,7 @@ try {
     }
     return out;
   });
-  ko.length === 0 ? ok('영어 설정 화면(사용자·권한)에 한국어 없음') : bad(`남은 한국어: ${JSON.stringify(ko)}`);
+  ko.length === 0 ? ok('영어 사람 화면(사용자·권한)에 한국어 없음') : bad(`남은 한국어: ${JSON.stringify(ko)}`);
   await ctx.close();
   errs.length === 0 ? ok('스크립트 오류 없음') : bad(errs.join(' | '));
 } finally {

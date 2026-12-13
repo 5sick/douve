@@ -1,0 +1,4 @@
+#!/bin/sh
+# 시험용 가짜 xauth: 쿠키 파일만 만든다
+while [ $# -gt 0 ]; do [ "$1" = -f ] && { : > "$2"; }; shift; done
+exit 0

@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<script src="/static/i18n-en.js"></script>
+<script src="/static/i18n.js"></script>
+<script src="/static/theme.js"></script>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Douve 승인</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="icon" href="/favicon.ico" sizes="32x32">
+<meta name="theme-color" content="#0c1424">
+<link rel="stylesheet" href="/static/style.css">
+<script src="/static/icons.js" defer></script>
+<script src="/static/app.js" defer></script>
+<script src="/static/approve.js" defer></script>
+</head>
+<body data-page="approve">
+<div class="center">
+  <div class="card login">
+    <div class="logo" id="logo"></div>
+    <h1 id="ap-title">승인</h1>
+    <p class="sub" id="ap-sub">확인하는 중…</p>
+    <dl class="kv" id="ap-info" hidden></dl>
+    <p class="meta" id="ap-warn" hidden></p>
+    <div class="stack">
+      <button id="ap-go" class="primary" hidden></button>
+    </div>
+    <p id="msg" class="msg" role="status"></p>
+  </div>
+</div>
+</body>
+</html>

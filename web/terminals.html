@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<script src="/static/i18n-en.js"></script>
+<script src="/static/i18n.js"></script>
+<script src="/static/theme.js"></script>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Douve 터미널</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="icon" href="/favicon.ico" sizes="32x32">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<link rel="manifest" href="/manifest.webmanifest">
+<meta name="theme-color" content="#0c1424">
+<link rel="stylesheet" href="/static/style.css">
+<script src="/static/app.js" defer></script>
+<script src="/static/terminals.js" defer></script>
+</head>
+<body data-page="terminals" class="term-page terms-page">
+<header class="term-bar terms-bar">
+  <a href="/dashboard" class="meta">← 서버</a>
+  <div id="tabs" class="term-tabs" role="tablist"></div>
+  <button id="tab-add" class="small" title="터미널 추가" aria-label="터미널 추가">+</button>
+  <span class="spacer"></span>
+  <button id="layout" class="small" aria-pressed="false">나란히</button>
+</header>
+<div id="panes" class="term-panes"></div>
+<div id="empty" class="terms-empty" hidden>
+  <p class="meta">열린 터미널이 없습니다.</p>
+  <button id="empty-add" class="primary small">터미널 추가</button>
+</div>
+<dialog id="add-dialog">
+  <form method="dialog" class="stack" id="add-form">
+    <h2>터미널 추가</h2>
+    <label class="field">서버 <select id="add-node"></select></label>
+    <label class="field">계정 <select id="add-user"></select></label>
+    <p class="meta">탭마다 패스키로 엽니다. 탭을 닫으면 그 서버의 셸도 끝납니다.</p>
+    <div class="row end">
+      <button type="button" id="add-cancel">취소</button>
+      <button type="submit" class="primary" id="add-go">열기</button>
+    </div>
+  </form>
+</dialog>
+<p id="msg" class="msg" role="status"></p>
+</body>
+</html>
