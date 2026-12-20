@@ -51,7 +51,7 @@ try {
   await page.reload();
   const ui = await page.evaluate(() => ({ theme: document.documentElement.dataset.theme, accent: getComputedStyle(document.documentElement).getPropertyValue('--accent').trim(),
     bg: getComputedStyle(document.body).backgroundColor, sel: document.getElementById('view-theme').value }));
-  ui.theme === 'dark' && ui.accent === '#34d399' && ui.bg === 'rgb(13, 14, 17)' && ui.sel === 'dark'
+  ui.theme === 'dark' && ui.accent === '#34d399' && ui.bg === 'rgb(13, 16, 22)' /* 어두운 테마의 기본 배경(안개) */ && ui.sel === 'dark'
     ? ok('화면 테마·강조 색 바꾸기 (저장됨)') : bad(`화면 테마 ${JSON.stringify(ui)}`);
   await page.click('#view-reset');
   (await page.evaluate(() => document.documentElement.dataset.theme)) === undefined ? ok('화면 설정 기본값으로') : bad('기본값');

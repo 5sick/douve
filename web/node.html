@@ -61,28 +61,28 @@
         <div class="row"><h2>보안</h2><a class="meta" href="/security">모든 서버 →</a></div>
         <div id="node-security" class="stack"></div>
       </div>
-      <div class="row"><h2>연결 진단</h2><button id="diag-run" class="small">다시 진단</button></div>
+      <div class="row"><h2 data-help="이 서버가 인터넷 쪽에서 어떻게 보이는지(공인 IP·공유기·통신사 NAT), Douve 입구가 이 서버의 앱에 어떻게 닿는지(입구·터널·직접), 다른 공인 서버에서 80·443·22로 들어와 본 결과를 보여 줍니다. 화면은 1분마다 새로 읽고, '다시 진단'은 밖에서 접속 시험까지 지금 다시 합니다.">연결 진단</h2><button id="diag-run" class="small">다시 진단</button></div>
       <div class="card stack" id="diag"><div class="meta">불러오는 중…</div></div>
       <div id="reach-box" hidden>
-        <h2>외부에서 접속 (80·443)</h2>
+        <h2 data-help="이 서버는 입구라서 인터넷에서 TCP 80·443을 받아 각 서비스로 넘깁니다. 밖에서 닿지 않으면 클라우드 방화벽(보안 목록)이나 공유기 포트포워딩, 서버 안 방화벽(ufw·firewalld)을 확인하세요.">외부에서 접속 (80·443)</h2>
         <div class="card stack" id="reach"></div>
       </div>
       <h2>시스템</h2>
       <dl class="kv card" id="system"></dl>
       <h2>디스크</h2>
       <ul class="list" id="disks"></ul>
-      <h2>실패한 systemd 유닛</h2>
+      <h2 data-help="systemctl list-units --state=failed 와 같은 목록입니다. 고친 뒤에도 남아 있으면 서버에서 systemctl reset-failed 로 지울 수 있습니다.">실패한 systemd 유닛</h2>
       <ul class="list" id="units"></ul>
     </section>
     <section>
       <h2>컨테이너</h2>
       <ul class="list" id="containers"></ul>
       <div id="containers-hint" class="meta stack" hidden></div>
-      <h2>WireGuard 피어</h2>
+      <h2 data-help="이 서버 WireGuard의 상대와 마지막 핸드셰이크 시각입니다. 주고받는 데이터가 있으면 약 2분마다 새로 맺으므로, 그보다 한참 오래됐다면 상대가 꺼졌거나 길이 막혔을 수 있습니다. 다만 주고받을 것이 없고 keepalive도 없으면 멀쩡해도 오래돼 보입니다.">WireGuard 피어</h2>
       <ul class="list" id="wg"></ul>
-      <h2>열린 포트</h2>
+      <h2 data-help="연결을 기다리는(LISTEN) TCP 포트와 그 프로그램입니다. 127.0.0.1·[::1]은 서버 안에서만, 0.0.0.0·[::]은 모든 주소에서 받습니다. 실제로 밖에서 닿는지는 방화벽에 달려 있습니다(연결 진단의 밖에서 접속 시험 참고).">열린 포트</h2>
       <ul class="list" id="ports"></ul>
-      <div class="row"><h2>터미널 기록</h2><span class="row"><a id="recordings-all" class="meta" href="/recordings">모든 기록 →</a><button id="recordings-clear" class="small danger" hidden>모두 삭제</button></span></div>
+      <div class="row"><h2 data-help="Douve 웹 터미널로 이 서버에 접속한 세션의 녹화 중 최근 20개입니다. 관리자는 모두, 운영자는 자기 것만 봅니다. 다시 보려면 패스키로 한 번 더 확인하고, 지우기는 관리자만 할 수 있습니다.">터미널 기록</h2><span class="row"><a id="recordings-all" class="meta" href="/recordings">모든 기록 →</a><button id="recordings-clear" class="small danger" hidden>모두 삭제</button></span></div>
       <ul class="list" id="recordings"></ul>
     </section>
   </div>

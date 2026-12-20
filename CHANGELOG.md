@@ -1,17 +1,45 @@
 # Changelog
 
+## Unreleased
+
 ## v0.5.0
 
 Not yet tried on real servers: the entry as its own unit (`douve-edge`) on Ubuntu 26.04 and Rocky 9 with
 SELinux, `douve ssh` on an SELinux server, the agent rollback test with `scripts/test-agent-rollback.sh hub`,
-and `sudo douve-hub update` under real systemd (it needs a release to update to). This version ran on the
-author's servers for five days before release, less than the usual seven (from 2026-12-15, probably without
-the last two changes: the shared message definitions and the menu icons), and the browser tests were not run
-for it.
+and `sudo douve-hub update` under real systemd (it needs a release to update to). Most of this version ran on the
+author's servers from 2026-12-15; this exact build (with the glass look, search and the screen touch-up) only
+from 2026-12-19, less than the usual seven days. The full test suite, browser tests included, was run on it.
 **Agent update** for: the separate entry,
 app logs and restart, `douve ssh` on SELinux, and the terminal and download flow control below. The other
 changes are Hub only.
 
+- **Screens match the glass background.** With a background on (the default), cards, lists and inputs
+  are now translucent white with a soft shadow instead of opaque boxes with grey borders, status colours
+  are less saturated, lists inside a card become rows, section titles are smaller, and on/off settings are
+  switches. The new default accent colour "Auto" is black on a glass background and blue otherwise; if you
+  picked a colour before, it stays. "Black" is also a new choice. With no background, the paper theme, or
+  colour blobs off, screens look as before.
+- `douve ssh --keep 10m` (command-line tool only): after you approve a connection, it stays open for the given
+  time after its last use (at most 1 hour, default from `DOUVE_SSH_KEEP`), and the next `douve ssh` to the same
+  server and account reuses it without another approval (OpenSSH connection sharing). `douve ssh --close` and
+  `douve logout` close it. The agent still allows one connection per approval, and the access log shows that one
+  connection. While it is kept, other programs running as you on that computer can use it without a touch. Not on
+  Windows OpenSSH. Off unless you pass `--keep`. Tried with a stand-in `ssh` only, not real OpenSSH yet.
+- **Glass look for the web pages with the menu.** The side menu, a new top bar showing where you are
+  ("Servers / node2"), the menu tabs and the period picker float as frosted glass over a soft colored
+  backdrop; the content cards stay solid so text reads the same. The side menu also lists the servers with a
+  short badge (node1 → N1) and a status dot. Pick the backdrop (Fog, Sky, Lilac, Peach or None) and turn the
+  color glow off from the new "Background" button in the top bar or under Account → Display; it is saved in
+  this browser only. Turning the glow off, the None backdrop, the Paper theme and the system "reduce
+  transparency" setting all turn the blur off. The terminal and remote desktop are always a plain color.
+  Phones keep a plain bottom bar. Web only, no agent update needed.
+- **Search (Ctrl K) and "?" help next to headings.** A "Search" button under the logo (a magnifier in the top bar
+  on phones), Ctrl+K / ⌘K, or "/" outside a text box opens one box that finds menu pages, servers, apps,
+  services and your own server accounts (terminal, remote desktop) by name; arrow keys and Enter open the
+  match. It lists only what your role already lets you see (the Hub checks each list as before). Headings
+  whose meaning is not obvious (Home "To check", a server's connection check, open ports, WireGuard peers,
+  failed units, terminal recordings, the entry's 80/443, Services) get a small "?" that explains them.
+  Web only, no agent update needed.
 - **The entry (reverse proxy) now runs outside the agent**, as its own unit `douve-edge.service`, so
   updating or restarting the agent no longer drops open WebSockets on public sites.
   - It is the agent binary copied to `/usr/local/bin/douve-edge`, running as a systemd temporary

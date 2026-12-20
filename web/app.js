@@ -579,6 +579,448 @@ function langSwitch() {
   return b;
 }
 
+// ---------- 배경 고르기 (위 경로 줄의 "배경" 창과 계정 화면 "화면" 칸이 함께 쓴다) ----------
+// 값은 theme.js(window.douveView)가 이 브라우저에 저장하고 <html data-bg>로 적용한다.
+const BG_TEXT = { fog: '안개', sky: '하늘', lilac: '라일락', peach: '복숭아', none: '없음' };
+function bgPicker() {
+  const V = window.douveView;
+  const box = document.createElement('div');
+  box.className = 'stack tight';
+  const sw = document.createElement('div');
+  sw.className = 'bg-swatches';
+  sw.setAttribute('role', 'radiogroup');
+  sw.setAttribute('aria-label', '배경');
+  for (const b of V.BGS) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'bg-swatch';
+    btn.setAttribute('role', 'radio');
+    btn.dataset.bg = b;
+    const pv = document.createElement('span');
+    pv.className = `pv pv-${b}`;
+    const name = document.createElement('span');
+    name.textContent = BG_TEXT[b];
+    btn.append(pv, name);
+    btn.addEventListener('click', () => V.save({ bg: b }));
+    sw.append(btn);
+  }
+  const cb = document.createElement('input');
+  cb.type = 'checkbox';
+  cb.addEventListener('change', () => V.save({ blobs: cb.checked }));
+  const lbl = document.createElement('label');
+  lbl.className = 'check';
+  const t = document.createElement('span');
+  t.textContent = '색 번짐 켜기';
+  lbl.append(cb, t);
+  const sync = () => {
+    const v = V.read();
+    for (const x of sw.children) x.setAttribute('aria-checked', String(x.dataset.bg === v.bg));
+    cb.checked = v.blobs && v.bg !== 'none';
+    cb.disabled = v.bg === 'none';
+  };
+  window.addEventListener('douve-view', sync);
+  sync();
+  box.append(sw, lbl);
+  return box;
+}
+
+// 위 경로 줄: "메뉴 / 지금 화면"과 배경 고르기. 지금 화면 이름은 그 화면의 제목(h1)을, 제목이 메뉴 이름과
+// 같으면 탭 이름을 쓴다 (서버 상세처럼 제목이 나중에 채워지는 화면은 바뀌면 따라간다).
+function mountTopbar(content, section, active) {
+  const bar = document.createElement('div');
+  bar.className = 'topbar';
+  const crumbs = document.createElement('nav');
+  crumbs.className = 'crumbs';
+  crumbs.setAttribute('aria-label', '위치');
+  const sec = NAV.find((n) => n.key === section);
+  const tab = (SECTIONS[section] || []).find((t) => t.key === active);
+  const first = document.createElement('a');
+  first.href = sec ? sec.href : '/';
+  first.textContent = sec ? sec.label : 'Douve';
+  const sep = document.createElement('span');
+  sep.className = 'sep';
+  sep.setAttribute('aria-hidden', 'true');
+  sep.textContent = '/';
+  const here = document.createElement('span');
+  here.className = 'here';
+  here.dataset.noI18n = ''; // 이미 번역된 제목·탭 이름을 옮겨 온다
+  crumbs.append(first, sep, here);
+  const h1 = content.querySelector('main h1');
+  let onTab = null;
+  const update = () => {
+    const title = (h1 ? h1.textContent : '').replace(/\s+/g, ' ').trim();
+    const same = !title || title === first.textContent || (sec && title === sec.label);
+    const tabText = onTab ? onTab.textContent : (tab ? tab.label : '');
+    here.textContent = same ? (tabText !== first.textContent ? tabText : '') : title;
+    sep.hidden = !here.textContent;
+    if (here.textContent) here.setAttribute('aria-current', 'page'); else here.removeAttribute('aria-current');
+  };
+  onTab = content.querySelector('nav.subnav a.on'); // 메뉴 탭 (번역된 글자를 그대로 쓴다)
+  if (h1) new MutationObserver(update).observe(h1, { childList: true, subtree: true, characterData: true });
+  // 영어 화면이면 메뉴 이름·탭 이름이 뒤늦게 번역되므로 따라간다
+  for (const e of [first, onTab]) if (e) new MutationObserver(update).observe(e, { childList: true, subtree: true, characterData: true });
+
+  const wrap = document.createElement('div');
+  wrap.className = 'bg-wrap';
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = 'bg-btn';
+  btn.setAttribute('aria-expanded', 'false');
+  btn.setAttribute('aria-haspopup', 'dialog');
+  const btnText = document.createElement('span');
+  btnText.textContent = '배경';
+  btn.append(icon('palette', 16), btnText);
+  const pop = document.createElement('div');
+  pop.className = 'bg-pop';
+  pop.setAttribute('role', 'dialog');
+  pop.setAttribute('aria-label', '배경');
+  pop.hidden = true;
+  const head = document.createElement('strong');
+  head.textContent = '배경';
+  const note = document.createElement('p');
+  note.className = 'meta';
+  note.textContent = '이 브라우저에만 저장됩니다. 색 번짐을 끄면 흐림도 꺼져 가벼워집니다. 터미널·원격 화면은 늘 단색입니다.';
+  pop.append(head, bgPicker(), note);
+  const open = (on) => {
+    pop.hidden = !on;
+    btn.setAttribute('aria-expanded', String(on));
+  };
+  btn.addEventListener('click', () => open(pop.hidden));
+  document.addEventListener('click', (e) => { if (!pop.hidden && !wrap.contains(e.target)) open(false); });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && !pop.hidden) { open(false); btn.focus(); }
+  });
+  wrap.append(btn, pop);
+  bar.append(crumbs, findButton('top-find', false), wrap);
+  content.prepend(bar);
+  update();
+}
+
+// 사이드바의 서버 목록: 머리글자 배지(node1 → N1)와 상태 점. 운영자 이상만 보인다 (서버 API가 다시 확인)
+function nodeInitials(name) {
+  const s = String(name || '').trim();
+  const digits = (s.match(/(\d{1,2})$/) || [])[1];
+  const words = s.replace(/\d+$/, '').split(/[\s._-]+/).filter(Boolean);
+  const head = [...(words[0] || s || '?')][0];
+  if (digits) return (head + digits).toUpperCase();
+  if (words.length > 1) return (head + [...words[1]][0]).toUpperCase();
+  return [...s].slice(0, 2).join('').toUpperCase() || '?';
+}
+// 이름으로 배지 색을 고른다 (같은 이름은 늘 같은 색)
+function nodeColor(name) {
+  let h = 0;
+  for (const ch of String(name)) h = (h * 31 + ch.codePointAt(0)) >>> 0;
+  return h % 6;
+}
+const SIDE_NODES_MAX = 8;
+function renderSideNodes(box, head, nodes) {
+  const cur = document.body.dataset.page === 'node' ? Number(new URLSearchParams(location.search).get('id')) : 0;
+  const used = new Set();
+  const rows = nodes.slice(0, SIDE_NODES_MAX).map((n, i) => {
+    let ini = nodeInitials(n.name);
+    if (used.has(ini)) ini = `${[...ini][0]}${i + 1}`;
+    used.add(ini);
+    const a = document.createElement('a');
+    a.className = `side-node${n.id === cur ? ' on' : ''}`;
+    a.href = `/node?id=${n.id}`;
+    if (n.id === cur) a.setAttribute('aria-current', 'page');
+    const bd = document.createElement('span');
+    const c = nodeColor(n.name);
+    bd.className = `bd${c ? ` c${c}` : ''}`;
+    bd.setAttribute('aria-hidden', 'true');
+    bd.textContent = ini;
+    const nm = document.createElement('span');
+    nm.className = 'nm';
+    nm.dataset.noI18n = '';
+    nm.textContent = n.name;
+    const dot = document.createElement('span');
+    dot.className = `dot ${n.connected ? 'on' : 'off'}`;
+    dot.title = n.connected ? '접속' : '끊김';
+    a.append(bd, nm, dot);
+    return a;
+  });
+  if (nodes.length > SIDE_NODES_MAX) {
+    const more = document.createElement('a');
+    more.className = 'more';
+    more.href = '/dashboard';
+    more.textContent = `외 ${nodes.length - SIDE_NODES_MAX}대`;
+    rows.push(more);
+  }
+  head.firstChild.textContent = `서버 ${nodes.length}`;
+  box.replaceChildren(...rows);
+  head.hidden = box.hidden = nodes.length === 0;
+}
+
+// ---------- 검색 (Ctrl K) ----------
+// 메뉴 화면·서버·앱·서비스·내 서버 계정을 이름으로 찾아 바로 간다. 목록은 열 때 읽어 30초 동안 다시 쓴다.
+// 서버가 그 사람 역할로 다시 거르므로, 볼 수 없는 API는 실패해도 그냥 빠진다.
+let shellRole = '';
+let findCache = null;
+async function findItems() {
+  if (findCache && Date.now() - findCache.at < 30000) return findCache.items;
+  const items = [];
+  const add = (group, name, sub, href, ic, opts = {}) => items.push({ group, name, sub, href, icon: ic, ...opts });
+  for (const n of NAV) {
+    if (!roleAllows(shellRole, n.need)) continue;
+    const tabs = (SECTIONS[n.key] || []).filter((t) => roleAllows(shellRole, t.need));
+    if (!tabs.length) add('메뉴', n.label, '', n.href, n.icon);
+    for (const t of tabs) add('메뉴', t.label, t.label === n.label ? '' : n.label, t.href, n.icon);
+  }
+  const op = roleAllows(shellRole, 'operator');
+  const [nodes, compose, services, home] = await Promise.all([
+    op ? api('/api/nodes').catch(() => null) : null,
+    op ? api('/api/compose').catch(() => null) : null,
+    op ? api('/api/services').catch(() => null) : null,
+    api('/api/home').catch(() => null),
+  ]);
+  for (const n of nodes?.nodes || []) {
+    add('서버', n.name, [n.hostname !== n.name ? n.hostname : '', n.connected ? '접속' : '끊김'].filter(Boolean).join(' · '),
+      `/node?id=${n.id}`, 'server', { user: true });
+  }
+  for (const n of compose?.nodes || []) {
+    for (const a of n.apps || []) {
+      const label = a.owner ? `${a.owner}/${a.name}` : a.name;
+      add('앱', label, n.name, `/apps?app=${n.id}:${encodeURIComponent(label)}`, 'package', { user: true });
+    }
+  }
+  const prefix = (s) => (s.path_prefix && s.path_prefix !== '/' ? s.path_prefix : '');
+  for (const s of services?.services || []) {
+    add('서비스', s.name, `${s.host}${prefix(s)}`, `https://${s.host}${prefix(s)}`, 'globe', { user: true, external: true });
+  }
+  if (!op) { // 운영자 이상은 서비스 목록으로 충분하다. 일반 사용자는 홈에 보이는 앱
+    for (const it of home?.items || []) add('서비스', it.name, it.url.replace(/^https?:\/\//, ''), it.url, 'globe', { user: true, external: true });
+  }
+  for (const l of home?.logins || []) {
+    const q = `node=${l.node_id}&user=${encodeURIComponent(l.account)}`;
+    if (l.terminal) add('서버 계정', `${l.name} · ${l.account}`, '터미널', `/terminal?${q}`, 'terminal', { user: true });
+    if (l.desktop) add('서버 계정', `${l.name} · ${l.account}`, '원격 화면', `/desktop?${q}`, 'app-window', { user: true });
+  }
+  const seen = new Set();
+  const out = items.filter((x) => (seen.has(x.href) ? false : seen.add(x.href)));
+  findCache = { at: Date.now(), items: out };
+  return out;
+}
+
+// 이름이 앞에서 맞으면 먼저, 안에 있으면 다음, 설명(서버 이름·주소)에만 있으면 마지막
+const findNorm = (s) => String(s || '').toLowerCase().replace(/\s+/g, '');
+function findScore(x, q) {
+  const names = [x.name, x.user ? '' : window.t(x.name)].map(findNorm);
+  if (names.some((n) => n && n.startsWith(q))) return 3;
+  if (names.some((n) => n && n.includes(q))) return 2;
+  const subs = [x.sub, x.user ? '' : window.t(x.sub)].map(findNorm);
+  return subs.some((s) => s && s.includes(q)) ? 1 : 0;
+}
+
+const FIND_GROUPS = ['메뉴', '서버', '앱', '서비스', '서버 계정'];
+const FIND_MAX = 8; // 무리마다 (빈 검색은 메뉴·서버만)
+let findDlg = null;
+function openFind() {
+  if (findDlg) { if (!findDlg.open) findDlg.showModal(); findDlg.querySelector('input').select(); return; }
+  const dlg = document.createElement('dialog');
+  dlg.className = 'find';
+  dlg.setAttribute('aria-label', '검색');
+  const bar = document.createElement('div');
+  bar.className = 'find-bar';
+  const input = document.createElement('input');
+  input.type = 'search';
+  input.placeholder = '서버 · 앱 · 서비스 · 메뉴 이름';
+  input.autocomplete = 'off';
+  input.spellcheck = false;
+  input.setAttribute('role', 'combobox');
+  input.setAttribute('aria-expanded', 'true');
+  input.setAttribute('aria-controls', 'find-list');
+  input.setAttribute('aria-autocomplete', 'list');
+  const esc = document.createElement('kbd');
+  esc.textContent = 'Esc';
+  bar.append(icon('search', 18), input, esc);
+  const list = document.createElement('div');
+  list.id = 'find-list';
+  list.className = 'find-list';
+  list.setAttribute('role', 'listbox');
+  list.setAttribute('aria-label', '찾은 것');
+  const foot = document.createElement('p');
+  foot.className = 'find-foot meta';
+  foot.textContent = '↑↓ 고르기 · Enter 열기 · 볼 수 있는 것만 나옵니다';
+  dlg.append(bar, list, foot);
+  document.body.append(dlg);
+  findDlg = dlg;
+
+  let all = [];
+  let shown = [];
+  let cur = 0;
+  const go = (x) => {
+    dlg.close();
+    if (x.external) window.open(x.href, '_blank', 'noopener');
+    else location.href = x.href;
+  };
+  const mark = () => {
+    list.querySelectorAll('[role=option]').forEach((o, i) => {
+      o.setAttribute('aria-selected', String(i === cur));
+      if (i === cur) { input.setAttribute('aria-activedescendant', o.id); o.scrollIntoView({ block: 'nearest' }); }
+    });
+    if (!shown.length) input.removeAttribute('aria-activedescendant');
+  };
+  const render = () => {
+    const q = findNorm(input.value);
+    const scored = q ? all.map((x) => ({ x, s: findScore(x, q) })).filter((r) => r.s) : all
+      .filter((x) => x.group === '메뉴' || x.group === '서버').map((x) => ({ x, s: 1 }));
+    shown = [];
+    const nodes = [];
+    for (const g of FIND_GROUPS) {
+      const rows = scored.filter((r) => r.x.group === g).sort((a, b) => b.s - a.s).slice(0, FIND_MAX);
+      if (!rows.length) continue;
+      const head = document.createElement('div');
+      head.className = 'find-group';
+      head.setAttribute('role', 'presentation');
+      head.textContent = g;
+      nodes.push(head);
+      for (const { x } of rows) {
+        const i = shown.length;
+        shown.push(x);
+        const o = document.createElement('a');
+        o.id = `find-opt-${i}`;
+        o.className = 'find-opt';
+        o.href = x.href;
+        o.tabIndex = -1;
+        o.setAttribute('role', 'option');
+        if (x.external) { o.target = '_blank'; o.rel = 'noopener'; }
+        const nm = document.createElement('span');
+        nm.className = 'nm';
+        nm.textContent = x.name;
+        if (x.user) nm.dataset.noI18n = '';
+        const sub = document.createElement('span');
+        sub.className = 'sub';
+        sub.textContent = x.sub;
+        if (x.user && x.group !== '서버 계정' && x.group !== '서버') sub.dataset.noI18n = '';
+        o.append(icon(x.icon, 16), nm, sub);
+        if (x.external) o.append(icon('external-link', 14));
+        o.addEventListener('click', (e) => { e.preventDefault(); go(x); });
+        o.addEventListener('mousemove', () => { if (cur !== i) { cur = i; mark(); } });
+        nodes.push(o);
+      }
+    }
+    if (!nodes.length) {
+      const none = document.createElement('p');
+      none.className = 'find-none meta';
+      none.textContent = all.length ? '맞는 것이 없습니다.' : '읽는 중…';
+      nodes.push(none);
+    }
+    list.replaceChildren(...nodes);
+    cur = Math.min(cur, Math.max(shown.length - 1, 0));
+    mark();
+  };
+  input.addEventListener('input', () => { cur = 0; render(); });
+  input.addEventListener('keydown', (e) => {
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      if (!shown.length) return;
+      cur = (cur + (e.key === 'ArrowDown' ? 1 : -1) + shown.length) % shown.length;
+      mark();
+    } else if (e.key === 'Enter' && !e.isComposing) {
+      e.preventDefault();
+      if (shown[cur]) go(shown[cur]);
+    }
+  });
+  dlg.addEventListener('click', (e) => { if (e.target === dlg) dlg.close(); }); // 바깥(배경) 누르면 닫기
+  dlg.addEventListener('close', () => { input.value = ''; });
+  const load = () => findItems().then((items) => { all = items; render(); }).catch(() => {});
+  dlg.addEventListener('douve-find-open', load);
+  render();
+  dlg.showModal();
+  load();
+}
+function showFind() {
+  const reopen = !!findDlg;
+  openFind();
+  if (reopen) findDlg.dispatchEvent(new Event('douve-find-open'));
+}
+// 단축키: Ctrl+K / ⌘K는 어디서나, "/"는 입력 칸 밖에서만 (메뉴가 있는 화면만. 터미널 화면에는 없다)
+function bindFindKeys() {
+  document.addEventListener('keydown', (e) => {
+    if (e.defaultPrevented || e.isComposing) return;
+    const typing = e.target.closest?.('input, textarea, select, [contenteditable=""], [contenteditable=true]');
+    const ctrlK = (e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'k';
+    const slash = e.key === '/' && !e.ctrlKey && !e.metaKey && !e.altKey && !typing;
+    if (!ctrlK && !slash) return;
+    if (document.querySelector('dialog[open]:not(.find)')) return; // 다른 창이 열려 있으면 그대로
+    e.preventDefault();
+    showFind();
+  });
+}
+const isMac = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
+function findButton(cls, withText) {
+  const b = document.createElement('button');
+  b.type = 'button';
+  b.className = cls;
+  b.setAttribute('aria-haspopup', 'dialog');
+  b.setAttribute('aria-label', '서버 · 앱 찾기');
+  b.title = `검색 (${isMac ? '⌘K' : 'Ctrl K'})`;
+  b.append(icon('search', 16));
+  if (withText) {
+    const t = document.createElement('span');
+    t.className = 'tx';
+    t.textContent = '검색';
+    const k = document.createElement('kbd');
+    k.dataset.noI18n = '';
+    k.textContent = isMac ? '⌘K' : 'Ctrl K';
+    b.append(t, k);
+  }
+  b.addEventListener('click', showFind);
+  return b;
+}
+
+// ---------- 제목 옆 ? 안내 ----------
+// <h2 data-help="설명">: 제목 옆에 ? 단추를 달고, 누르면 그 설명을 작은 창으로 보인다. 한 번에 하나만 열린다.
+let helpSeq = 0;
+function mountHelp(root = document) {
+  for (const h of root.querySelectorAll('[data-help]')) {
+    if (h.querySelector(':scope > .help-wrap')) continue;
+    const id = `help-${++helpSeq}`;
+    const wrap = document.createElement('span');
+    wrap.className = 'help-wrap';
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'help-q';
+    btn.textContent = '?';
+    btn.setAttribute('aria-expanded', 'false');
+    btn.setAttribute('aria-controls', id);
+    btn.setAttribute('aria-label', `${h.textContent.trim()} 안내`);
+    const pop = document.createElement('span');
+    pop.id = id;
+    pop.className = 'help-pop';
+    pop.setAttribute('role', 'note');
+    pop.hidden = true;
+    pop.textContent = h.dataset.help;
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const on = pop.hidden;
+      closeHelp();
+      pop.hidden = !on;
+      btn.setAttribute('aria-expanded', String(on));
+      if (on) { // 화면 오른쪽 끝에 걸리면 왼쪽으로 펼친다
+        pop.classList.remove('left');
+        if (pop.getBoundingClientRect().right > window.innerWidth - 8) pop.classList.add('left');
+      }
+    });
+    wrap.append(btn, pop);
+    h.append(wrap);
+  }
+}
+function closeHelp() {
+  for (const p of document.querySelectorAll('.help-pop:not([hidden])')) {
+    p.hidden = true;
+    document.querySelector(`[aria-controls="${p.id}"]`)?.setAttribute('aria-expanded', 'false');
+  }
+}
+document.addEventListener('click', (e) => { if (!e.target.closest('.help-pop')) closeHelp(); });
+document.addEventListener('keydown', (e) => {
+  if (e.key !== 'Escape') return;
+  const open = document.querySelector('.help-pop:not([hidden])');
+  if (!open) return;
+  closeHelp();
+  document.querySelector(`[aria-controls="${open.id}"]`)?.focus();
+});
+
 function mountShell(active) {
   const side = document.createElement('nav');
   side.className = 'side';
@@ -591,10 +1033,21 @@ function mountShell(active) {
   logo.src = '/favicon.svg';
   logo.alt = '';
   brand.append(logo, 'Douve');
-  side.append(brand);
+  side.append(brand, findButton('side-find', true));
   const counts = {};
   const items = {};
   const section = sectionOf(active);
+  const nodesHead = document.createElement('div');
+  nodesHead.className = 'side-group';
+  nodesHead.hidden = true;
+  const nodesAll = document.createElement('a');
+  nodesAll.href = '/dashboard';
+  nodesAll.setAttribute('aria-label', '서버 목록');
+  nodesAll.append(icon('chevron-right', 14));
+  nodesHead.append(document.createElement('span'), nodesAll);
+  const nodesBox = document.createElement('div');
+  nodesBox.className = 'side-nodes';
+  nodesBox.hidden = true;
   for (const n of NAV) {
     const a = document.createElement('a');
     a.className = `nav-item${n.key === section ? ' on' : ''}${n.wide ? ' wide-only' : ''}`;
@@ -609,7 +1062,10 @@ function mountShell(active) {
     a.append(icon(n.icon, 18), label, c);
     if (n.need) a.hidden = true; // 역할을 알기 전에는 숨긴다
     items[n.key] = a;
-    if (n.key === 'account') side.append(Object.assign(document.createElement('div'), { className: 'spacer' }));
+    if (n.key === 'account') {
+      side.append(nodesHead, nodesBox);
+      side.append(Object.assign(document.createElement('div'), { className: 'spacer' }));
+    }
     side.append(a);
   }
   const who = document.createElement('div');
@@ -639,11 +1095,15 @@ function mountShell(active) {
     const main = content.querySelector('main');
     (main || content).prepend(bar);
   }
+  mountTopbar(content, section, active);
+  bindFindKeys();
   shell.append(side, content);
   document.body.append(shell);
 
   const refresh = () => api('/api/summary').then((s) => {
     who.textContent = s.email;
+    if (shellRole !== s.role) findCache = null;
+    shellRole = s.role;
     for (const n of NAV) items[n.key].hidden = !roleAllows(s.role, n.need);
     for (const t of Object.values(tabs)) t.a.hidden = !roleAllows(s.role, t.need);
     // 메뉴는 그 사람이 열 수 있는 첫 탭으로 (운영자의 "앱"은 서비스 화면)
@@ -657,6 +1117,9 @@ function mountShell(active) {
     const set = (k, n) => { counts[k].textContent = n; counts[k].hidden = !n; };
     // 홈의 "확인할 것"과 같은 기준: 열린 알림 + 보안 이슈 (응답 없는 서버는 알림으로 이미 셈)
     set('servers', s.alerts + (s.security_open || 0));
+    if (roleAllows(s.role, 'operator')) {
+      api('/api/nodes').then(({ nodes }) => renderSideNodes(nodesBox, nodesHead, nodes || [])).catch(() => {});
+    }
   }).catch(() => {});
   refresh();
   setInterval(() => { if (!document.hidden) refresh(); }, 60000);
@@ -665,6 +1128,7 @@ function mountShell(active) {
 document.addEventListener('DOMContentLoaded', () => {
   const page = document.body.dataset.page;
   if (document.body.dataset.shell) mountShell(document.body.dataset.shell);
+  mountHelp();
   if ($('logo')) $('logo').append(Object.assign(document.createElement('img'), { src: '/favicon.svg', alt: '' }));
   // 로그인·초대처럼 메뉴가 없는 화면은 카드 아래에 언어 바꾸기
   if (!document.body.dataset.shell && document.querySelector('.card')) document.querySelector('.card').append(langSwitch());

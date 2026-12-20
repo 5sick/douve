@@ -21,7 +21,21 @@
 
 ## 지금 (2026-12-20 기준)
 
-- 공개 준비: **v0.5.0** (dev main, CHANGELOG "v0.5.0"). 판 번호를 0.5로 올린 이유: 입구를 Agent 밖 유닛(`douve-edge`)으로
+- **v0.5.0 공개** (12-20). 클라우드 세션이 먼저 b7ab0c9 무렵 코드로 공개 main `5b2a41a`를 만들었지만(태그 push는 403),
+  사용자가 "지금 운영 판으로" 정해서 node2에서 dev main(운영 Hub `v0.3.1-145-ga7b5ab2`와 같은 코드 + 문서)을 다시 내보내고
+  그 커밋에 `v0.5.0` 태그를 붙였다. 유리 디자인·검색(Ctrl K)·`douve ssh --keep`·화면 다듬기가 함께 들어감.
+- 기준 확인:
+  1. 자동 시험: node2에서 `make test`·`make e2e` 전체(브라우저 시험 포함) 통과 (12-20, e2e 875개 ok, 실패 0).
+  2. 운영 기간: 대부분 12-15부터, 이 판 그대로는 12-19부터 (7일 못 채움, CHANGELOG에 적음).
+  3. 실기 확인 전: `douve-edge` 두 OS, `douve ssh` SELinux, 되돌리기 시험(`… hub`), `sudo douve-hub update` 실제 systemd. CHANGELOG v0.5.0 맨 위.
+  4. 보안 설명: 12-13과 같음.
+  5. 공개 사본 개인정보 검사: `scripts/publish-public.sh` 통과.
+- **v0.4.0 태그는 붙이지 않았다** (공개 main `700a35c`에 내용만 있음, 사용자가 정할 일). 뒤늦게 붙이면 v0.5.0보다 늦게 "최신" 릴리스로 보일 수 있다.
+- v0.4.0에 적은 "실기 확인 전"(원격 화면 root Agent·SELinux, CLI 맥·윈도우, 깨끗한 서버 설치)은 그대로 남아 있다.
+
+### 이전 기록 (2026-12-20, 클라우드 세션)
+
+- **v0.5.0 공개** (12-20, 공개 저장소 main `5b2a41a`, dev 쪽 커밋 3882e2e — 그 뒤 dev main 변경은 CHANGELOG "Unreleased"). 태그 `v0.4.0`(700a35c)·`v0.5.0`(5b2a41a) push는 클라우드에서 403 → 사용자가 직접. 판 번호를 0.5로 올린 이유: 입구를 Agent 밖 유닛(`douve-edge`)으로
   분리, 앱 로그·재시작, `sudo douve-hub update`, 서비스 점검·출입 기록 한 목록 같은 새 기능이 들어가서 (고침만이면 0.4.x).
 - 12-16 사용자 "공개판 내보내자" → 12-16 "12-22 뒤에" → 12-20 "올려 오늘". 기준 중 못 채운 것은 CHANGELOG v0.5.0 맨 위에 적음:
   1. 자동 시험: `make test` 통과, `make e2e`는 브라우저 시험(passkey_flow·invite_flow, terminal·desktop·ssh의 화면 부분)을

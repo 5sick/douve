@@ -1,5 +1,5 @@
 'use strict';
-// 보기 설정 화면: 계정 화면의 "화면" (테마·강조 색·글꼴·글자 크기)과, 터미널 화면이 함께 쓰는 글꼴 고르기.
+// 보기 설정 화면: 계정 화면의 "화면" (테마·강조 색·배경·글꼴·글자 크기)과, 터미널 화면이 함께 쓰는 글꼴 고르기.
 // 값은 theme.js(window.douveView)가 이 브라우저에 저장하고 적용한다.
 
 const FONT_UI = ['Pretendard', 'Noto Sans KR', 'Spoqa Han Sans Neo', 'IBM Plex Sans KR', 'SUIT', 'Nanum Gothic', 'Inter', 'Segoe UI', 'Roboto'];
@@ -56,7 +56,7 @@ function fontPicker(id, list, current, defaultLabel, onChange) {
 }
 
 const THEME_TEXT = { auto: '기기 설정 따라', light: '밝게', dark: '어둡게', black: '검정 (OLED)', paper: '종이 (따뜻한 밝은 색)' };
-const ACCENT_TEXT = { blue: '파랑', green: '초록', purple: '보라', orange: '주황', pink: '분홍', teal: '청록' };
+const ACCENT_TEXT = { auto: '자동 (유리 배경이면 검정)', ink: '검정', blue: '파랑', green: '초록', purple: '보라', orange: '주황', pink: '분홍', teal: '청록' };
 const SIZE_TEXT = { small: '작게', normal: '보통', large: '크게', xlarge: '아주 크게' };
 
 // 계정 화면 "화면" 칸
@@ -75,19 +75,22 @@ function renderViewSettings(box) {
     const b = vEl('button', { type: 'button', class: `swatch swatch-${a}`, role: 'radio', title: ACCENT_TEXT[a], 'aria-label': ACCENT_TEXT[a], 'data-accent': a });
     b.setAttribute('aria-checked', String(a === cur.accent));
     b.addEventListener('click', () => {
-      V.save({ accent: a });
+      V.save({ accent: a, accentSet: a !== 'auto' });
       for (const x of swatches.children) x.setAttribute('aria-checked', String(x.dataset.accent === a));
     });
     swatches.append(b);
   }
   const reset = vEl('button', { type: 'button', class: 'small', text: '기본값으로', id: 'view-reset' });
   reset.addEventListener('click', () => {
-    V.save({ theme: 'auto', accent: 'blue', size: 'normal', font: '', mono: '' });
+    V.save({ theme: 'auto', accent: 'auto', accentSet: false, size: 'normal', font: '', mono: '', bg: 'fog', blobs: true });
     renderViewSettings(box);
   });
   box.replaceChildren(vEl('div', { class: 'card stack view-settings' }, [
     field('테마', select('view-theme', V.THEMES, THEME_TEXT, cur.theme, 'theme')),
     vEl('div', { class: 'field' }, [vEl('span', { text: '강조 색' }), swatches]),
+    // 배경 고르기는 app.js(위 경로 줄의 "배경" 창과 같은 것)
+    ...(typeof bgPicker === 'function' ? [vEl('div', { class: 'field view-bg' }, [vEl('span', { text: '배경' }), bgPicker(),
+      vEl('span', { class: 'meta', text: '메뉴가 있는 화면의 바탕입니다. 색 번짐을 끄면 흐림도 꺼져 가벼워집니다. 종이 테마에서는 쓰지 않습니다.' })])] : []),
     field('글자 크기', select('view-size', V.SIZES, SIZE_TEXT, cur.size, 'size')),
     vEl('div', { class: 'field' }, [vEl('span', { text: '글꼴' }),
       fontPicker('view-font', FONT_UI, cur.font, '기본 (Pretendard·시스템 글꼴)', (f) => V.save({ font: f }))]),

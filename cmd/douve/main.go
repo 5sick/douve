@@ -2,6 +2,8 @@
 //
 //	douve login https://douve.example.com   브라우저에서 승인해 이 컴퓨터를 내 계정에 연결 (한 번)
 //	douve ssh [계정@]서버 [ssh 인자…]        서버에 접속. 접속마다 브라우저에서 패스키로 승인한다
+//	douve ssh --keep 10m [계정@]서버 …       승인한 연결을 마지막 사용 뒤 10분 두고 다음 douve ssh가 다시 쓴다 (윈도우 제외)
+//	douve ssh --close [계정@]서버            --keep으로 둔 연결을 바로 끊는다
 //	douve logout                             이 컴퓨터의 연결 정보를 지운다
 //
 // 접속마다 임시 키를 만들고, 그 키의 지문을 브라우저 승인 화면에서 확인한 뒤 패스키로 서명한다.
@@ -14,6 +16,8 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
@@ -26,6 +30,7 @@ import (
 	"os/signal"
 	"os/user"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -199,9 +204,158 @@ func newKey(dir string) (keyPath, publicKey string, err error) {
 	return keyPath, strings.TrimSpace(string(ssh.MarshalAuthorizedKey(sp))), nil
 }
 
+// keepMax는 --keep의 상한이다. 연결을 오래 둘수록 같은 계정의 다른 프로그램이 승인 없이 쓸 수 있는 시간이 길어진다.
+const keepMax = time.Hour
+
+type sshOpts struct {
+	keep  time.Duration // 0이면 예전처럼 접속 하나에 승인 하나
+	close bool
+	rest  []string // [계정@]서버 [ssh 인자…]
+}
+
+// parseSSHArgs는 서버 이름 앞의 douve 옵션(--keep, --close)을 읽는다. 서버 이름 뒤는 모두 ssh 인자다.
+// DOUVE_SSH_KEEP 환경 변수가 있으면 --keep의 기본값이 된다 (--keep 0으로 끌 수 있다).
+func parseSSHArgs(args []string, env string) (sshOpts, error) {
+	var o sshOpts
+	if env != "" {
+		d, err := parseKeep(env)
+		if err != nil {
+			return o, fmt.Errorf("DOUVE_SSH_KEEP: %w", err)
+		}
+		o.keep = d
+	}
+	for len(args) > 0 && strings.HasPrefix(args[0], "-") {
+		a := args[0]
+		switch {
+		case a == "--close":
+			o.close = true
+			args = args[1:]
+		case a == "--keep":
+			if len(args) < 2 {
+				return o, errors.New(t("--keep 뒤에 시간이 필요합니다 (예: --keep 10m)", "--keep needs a duration (e.g. --keep 10m)"))
+			}
+			d, err := parseKeep(args[1])
+			if err != nil {
+				return o, err
+			}
+			o.keep, args = d, args[2:]
+		case strings.HasPrefix(a, "--keep="):
+			d, err := parseKeep(strings.TrimPrefix(a, "--keep="))
+			if err != nil {
+				return o, err
+			}
+			o.keep, args = d, args[1:]
+		default:
+			return o, fmt.Errorf(t("모르는 옵션: %s (ssh 옵션은 서버 이름 뒤에 씁니다)", "Unknown option: %s (put ssh options after the server name)"), a)
+		}
+	}
+	if len(args) < 1 {
+		return o, errors.New(t("사용: douve ssh [--keep 10m] [--close] [계정@]서버 [ssh 인자…]", "Usage: douve ssh [--keep 10m] [--close] [account@]server [ssh arguments…]"))
+	}
+	if o.close && len(args) > 1 {
+		return o, errors.New(t("--close에는 서버 이름만 씁니다", "--close takes only the server name"))
+	}
+	o.rest = args
+	return o, nil
+}
+
+func parseKeep(v string) (time.Duration, error) {
+	if v == "0" {
+		return 0, nil
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil || d < 0 {
+		return 0, fmt.Errorf(t("시간 형식이 잘못되었습니다: %s (예: 10m, 30s, 1h)", "Bad duration: %s (e.g. 10m, 30s, 1h)"), v)
+	}
+	if d > 0 && d < time.Second {
+		d = time.Second
+	}
+	if d > keepMax {
+		return 0, fmt.Errorf(t("--keep은 최대 %s입니다", "--keep is at most %s"), keepMax)
+	}
+	return d, nil
+}
+
+// controlPath는 Douve 주소·계정·서버마다 하나인 OpenSSH 제어 소켓 경로다. dir은 0700이어야 한다.
+// ssh는 ControlPath의 %를 토큰으로 읽으므로 %%로 바꾼다.
+func controlPath(dir, hub, account, server string) string {
+	h := sha256.Sum256([]byte(hub + "\x00" + account + "\x00" + server))
+	return strings.ReplaceAll(filepath.Join(dir, hex.EncodeToString(h[:8])), "%", "%%")
+}
+
+// muxDir는 제어 소켓을 둘 폴더를 만들고 나만 들어갈 수 있게 한다 (같은 계정의 프로그램은 막지 못한다).
+func muxDir() (string, error) {
+	dir := filepath.Join(configDir(), "mux")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", err
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		return "", err
+	}
+	return dir, nil
+}
+
+// muxAlive는 제어 소켓 뒤에 승인된 연결이 살아 있는지 ssh에게 묻는다.
+func muxAlive(ctl string) bool {
+	cmd := exec.Command("ssh", "-o", "ControlPath="+ctl, "-O", "check", "douve")
+	return cmd.Run() == nil
+}
+
+// muxClientArgs는 살아 있는 연결을 다시 쓰는 ssh 인자다. 그사이 연결이 끊겼으면 ssh가 새로 접속하려 하는데,
+// ProxyCommand=false로 22번 포트나 다른 길로 나가지 않고 실패하게 한다.
+func muxClientArgs(ctl, account, server string) []string {
+	return []string{"-o", "ControlPath=" + ctl, "-o", "ControlMaster=no", "-o", "ProxyCommand=false",
+		"-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none", "-o", "PasswordAuthentication=no",
+		"-o", "KbdInteractiveAuthentication=no", "-o", "ForwardAgent=no", "-l", account, server}
+}
+
+// muxMasterArgs는 새로 승인받는 연결을 마지막 사용 뒤 keep 동안 두게 하는 ssh 인자다.
+func muxMasterArgs(ctl string, keep time.Duration) []string {
+	return []string{"-o", "ControlMaster=auto", "-o", "ControlPath=" + ctl,
+		"-o", fmt.Sprintf("ControlPersist=%d", int(keep/time.Second)), "-o", "ServerAliveInterval=30"}
+}
+
+// closeKept는 --keep으로 둔 연결을 모두 끊는다 (douve logout).
+func closeKept() {
+	if runtime.GOOS == "windows" {
+		return
+	}
+	ents, err := os.ReadDir(filepath.Join(configDir(), "mux"))
+	if err != nil {
+		return
+	}
+	for _, e := range ents {
+		ctl := strings.ReplaceAll(filepath.Join(configDir(), "mux", e.Name()), "%", "%%")
+		_ = exec.Command("ssh", "-o", "ControlPath="+ctl, "-O", "exit", "douve").Run()
+	}
+}
+
+func runSSH(args []string) {
+	cmd := exec.Command("ssh", args...)
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	signal.Ignore(os.Interrupt) // Ctrl+C는 ssh와 그 안의 프로그램이 받는다
+	if err := cmd.Run(); err != nil {
+		var ee *exec.ExitError
+		if errors.As(err, &ee) {
+			os.Exit(ee.ExitCode())
+		}
+		die("%v", err)
+	}
+}
+
 func cmdSSH(args []string) {
-	if len(args) < 1 || strings.HasPrefix(args[0], "-") {
-		die(t("사용: douve ssh [계정@]서버 [ssh 인자…]", "Usage: douve ssh [account@]server [ssh arguments…]"))
+	o, err := parseSSHArgs(args, os.Getenv("DOUVE_SSH_KEEP"))
+	if err != nil {
+		die("%v", err)
+	}
+	args = o.rest
+	if runtime.GOOS == "windows" && (o.keep > 0 || o.close) {
+		if o.close {
+			die(t("윈도우 OpenSSH는 연결 다시 쓰기를 지원하지 않습니다", "Windows OpenSSH does not support reusing connections"))
+		}
+		fmt.Fprintln(os.Stderr, t("윈도우 OpenSSH는 연결 다시 쓰기를 지원하지 않아 --keep 없이 접속합니다",
+			"Windows OpenSSH does not support reusing connections; connecting without --keep"))
+		o.keep = 0
 	}
 	c := loadConfig()
 	account, server, found := strings.Cut(args[0], "@")
@@ -216,6 +370,34 @@ func cmdSSH(args []string) {
 	}
 	if _, err := exec.LookPath("ssh"); err != nil {
 		die(t("ssh(OpenSSH 클라이언트)가 필요합니다", "ssh (the OpenSSH client) is required"))
+	}
+	ctl := ""
+	if o.keep > 0 || o.close {
+		md, err := muxDir()
+		if err != nil {
+			die("%v", err)
+		}
+		ctl = controlPath(md, c.Hub, account, server)
+		if len(ctl) > 90 { // 유닉스 소켓 경로 한도(맥 104바이트)에 ssh가 붙이는 임시 접미사 몫을 남긴다
+			die(t("설정 폴더 경로가 길어 연결을 둘 수 없습니다. DOUVE_CONFIG_DIR을 짧은 경로로 정하세요",
+				"The config folder path is too long to keep connections. Set DOUVE_CONFIG_DIR to a shorter path"))
+		}
+	}
+	if o.close {
+		if !muxAlive(ctl) {
+			fmt.Fprintln(os.Stderr, t("둔 연결이 없습니다", "No kept connection"))
+			return
+		}
+		if err := exec.Command("ssh", "-o", "ControlPath="+ctl, "-O", "exit", "douve").Run(); err != nil {
+			die("%v", err)
+		}
+		fmt.Fprintln(os.Stderr, t("둔 연결을 끊었습니다", "Closed the kept connection"))
+		return
+	}
+	if o.keep > 0 && muxAlive(ctl) {
+		fmt.Fprintf(os.Stderr, "%s\n", fmt.Sprintf(t("이미 승인한 연결을 다시 씁니다 (끊기: douve ssh --close %s)", "Reusing the connection you already approved (to close: douve ssh --close %s)"), args[0]))
+		runSSH(append(muxClientArgs(ctl, account, server), args[1:]...))
+		return
 	}
 	dir, err := os.MkdirTemp("", "douve-ssh-")
 	if err != nil {
@@ -251,6 +433,12 @@ func cmdSSH(args []string) {
 		"-o", "UserKnownHostsFile=" + filepath.Join(configDir(), "known_hosts"), "-o", "StrictHostKeyChecking=accept-new",
 		"-o", "PasswordAuthentication=no", "-o", "KbdInteractiveAuthentication=no", "-o", "ForwardAgent=no",
 		"-l", req.User, req.Node,
+	}
+	if o.keep > 0 {
+		// 임시 키는 인증에만 쓰므로 둔 연결이 있어도 접속이 끝나면 지운다
+		sshArgs = append(muxMasterArgs(ctl, o.keep), sshArgs...)
+		fmt.Fprintf(os.Stderr, "%s\n", fmt.Sprintf(t("승인하면 이 연결을 마지막 사용 뒤 %s 둡니다. 그동안 이 컴퓨터의 같은 계정 프로그램은 승인 없이 이 서버에 들어갈 수 있습니다.",
+			"Once approved, this connection is kept for %s after last use. Meanwhile, programs running as you on this computer can reach this server without approval."), o.keep))
 	}
 	cmd := exec.Command("ssh", append(sshArgs, args[1:]...)...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
@@ -342,8 +530,8 @@ func cmdProxy(args []string) {
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, t("사용: douve login <주소> | douve ssh [계정@]서버 [ssh 인자…] | douve logout | douve version",
-			"Usage: douve login <address> | douve ssh [account@]server [ssh arguments…] | douve logout | douve version"))
+		fmt.Fprintln(os.Stderr, t("사용: douve login <주소> | douve ssh [--keep 10m] [--close] [계정@]서버 [ssh 인자…] | douve logout | douve version",
+			"Usage: douve login <address> | douve ssh [--keep 10m] [--close] [account@]server [ssh arguments…] | douve logout | douve version"))
 		os.Exit(2)
 	}
 	switch os.Args[1] {
@@ -355,6 +543,7 @@ func main() {
 		cmdProxy(os.Args[2:])
 	case "logout":
 		_ = os.Remove(filepath.Join(configDir(), "cli.json"))
+		closeKept()
 		fmt.Fprintln(os.Stderr, t("이 컴퓨터의 연결 정보를 지웠습니다. Douve 계정 화면에서도 연결을 끊으세요.",
 			"Removed this computer's connection. Also disconnect it on your Douve account page."))
 	case "version", "--version":
