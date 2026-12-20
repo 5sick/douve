@@ -35,6 +35,7 @@ import (
 	"github.com/5sick/douve/internal/agent/backup"
 	"github.com/5sick/douve/internal/agent/collect"
 	"github.com/5sick/douve/internal/agent/update"
+	"github.com/5sick/douve/internal/proto"
 	"github.com/5sick/douve/internal/termauth"
 	"github.com/5sick/douve/internal/vault"
 )
@@ -116,8 +117,8 @@ func (b *backupRuntime) report(ctx context.Context) {
 	if cs, err := appContainers(ctx); err == nil {
 		apps = backup.Apps(backupContainers(cs))
 	}
-	_ = b.send(map[string]any{"type": "backup_report", "apps": apps, "has_recovery_key": b.recoveryKey() != "",
-		"stored": storedCopies()})
+	_ = b.send(proto.BackupReportMsg{Type: proto.BackupReport, Apps: apps, HasRecoveryKey: b.recoveryKey() != "",
+		Stored: storedCopies()})
 }
 
 func backupContainers(cs []collect.Container) []backup.Container {
@@ -214,30 +215,12 @@ func (b *backupRuntime) recoveryKey() string {
 }
 
 func (b *backupRuntime) handle(ctx context.Context, typ string, raw []byte) bool {
-	var m struct {
-		RID     string             `json:"rid"`
-		Job     *backup.Job        `json:"job"`
-		Name    string             `json:"name"`
-		Seq     int64              `json:"seq"`
-		Data    string             `json:"data"`
-		Last    bool               `json:"last"`
-		Size    int64              `json:"size"`
-		SHA256  string             `json:"sha256"`
-		Src     int64              `json:"src_node"`
-		Created int64              `json:"created"`
-		MAC     string             `json:"mac"`
-		File    string             `json:"file"`
-		Sel     backup.RestoreSel  `json:"selection"`
-		Auth    *termauth.OpenAuth `json:"auth"`
-		Reason  string             `json:"reason"`
-		Keep    int64              `json:"keep_until"`
-		Pin     string             `json:"pin"`
-	}
+	var m proto.Backup
 	switch typ {
-	case "backup_scan":
+	case proto.BackupScan:
 		go b.report(ctx)
 		return true
-	case "backup_make", "backup_ack", "backup_store", "backup_abort", "backup_fetch", "backup_restore", "backup_restore_data":
+	case proto.BackupMake, proto.BackupAck, proto.BackupStore, proto.BackupAbort, proto.BackupFetch, proto.BackupRestore, proto.BackupRestoreData:
 	default:
 		return false
 	}
@@ -245,12 +228,13 @@ func (b *backupRuntime) handle(ctx context.Context, typ string, raw []byte) bool
 		return true
 	}
 	switch typ {
-	case "backup_make":
-		if m.Job == nil {
+	case proto.BackupMake:
+		var job backup.Job
+		if len(m.Job) == 0 || json.Unmarshal(m.Job, &job) != nil {
 			return true
 		}
-		go b.make(ctx, m.RID, *m.Job)
-	case "backup_ack":
+		go b.make(ctx, m.RID, job)
+	case proto.BackupAck:
 		b.mu.Lock()
 		o := b.out[m.RID]
 		b.mu.Unlock()
@@ -260,16 +244,20 @@ func (b *backupRuntime) handle(ctx context.Context, typ string, raw []byte) bool
 			default:
 			}
 		}
-	case "backup_store":
-		b.store(m.RID, m.Src, m.Name, m.Seq, m.Data, m.Last, m.Size, m.SHA256,
-			copyMeta{Created: m.Created, MAC: m.MAC, Reason: m.Reason, KeepUntil: m.Keep}, m.Pin)
-	case "backup_fetch":
-		go b.fetch(ctx, m.RID, m.Src, m.Name, m.File)
-	case "backup_restore":
-		go b.restoreBegin(m.RID, m.Name, m.Created, m.SHA256, m.Sel, m.Auth)
-	case "backup_restore_data":
+	case proto.BackupStore:
+		b.store(m.RID, m.SrcNode, m.Name, m.Seq, m.Data, m.Last, m.Size, m.SHA256,
+			copyMeta{Created: m.Created, MAC: m.MAC, Reason: m.Reason, KeepUntil: m.KeepUntil}, m.Pin)
+	case proto.BackupFetch:
+		go b.fetch(ctx, m.RID, m.SrcNode, m.Name, m.File)
+	case proto.BackupRestore:
+		var sel backup.RestoreSel
+		if m.Selection != nil {
+			sel = backup.RestoreSel(*m.Selection)
+		}
+		go b.restoreBegin(m.RID, m.Name, m.Created, m.SHA256, sel, m.Auth)
+	case proto.BackupRestoreData:
 		b.restoreData(ctx, m.RID, m.Seq, m.Data, m.Last, m.Size, m.SHA256, m.Created, m.MAC)
-	case "backup_abort": // 받는 쪽이면 받던 파일을 지우고, 보내는 쪽이면 만들기·보내기를 그만둔다
+	case proto.BackupAbort: // 받는 쪽이면 받던 파일을 지우고, 보내는 쪽이면 만들기·보내기를 그만둔다
 		b.abortIn(m.RID)
 		b.abortRestore(m.RID)
 		b.mu.Lock()
@@ -287,7 +275,7 @@ func (b *backupRuntime) make(ctx context.Context, rid string, job backup.Job) {
 	project := job.Name
 	fail := func(err error) {
 		b.log.Warn("백업 실패", "backup", project, "err", err)
-		_ = b.send(map[string]any{"type": "backup_made", "rid": rid, "ok": false, "error": err.Error()})
+		_ = b.send(proto.BackupResult{Type: proto.BackupMade, RID: rid, Error: err.Error()})
 	}
 	if b.key == nil {
 		fail(errors.New("이 서버에서는 백업을 만들 수 없습니다 (root가 아님)"))
@@ -341,18 +329,18 @@ func (b *backupRuntime) make(ctx context.Context, rid string, job backup.Job) {
 	}
 	// 이 서버만 만들 수 있는 사본 표시 (되돌릴 때 받는 노드·Hub가 만든 가짜 사본을 거부한다)
 	mac := backup.CopyMAC(b.key, b.nodeID, job.Name, made.SHA256, made.Created)
-	_ = b.send(map[string]any{"type": "backup_made", "rid": rid, "ok": true, "size": made.Size, "sha256": made.SHA256,
-		"files": made.Files, "bytes": made.Bytes, "recovery_key": len(recipients) > 1, "created": made.Created, "mac": mac})
-	if err := b.stream(ctx, rid, "backup_data", file, made.Size, made.SHA256, nil, o); err != nil {
+	_ = b.send(proto.BackupResult{Type: proto.BackupMade, RID: rid, OK: true, Size: made.Size, SHA256: made.SHA256,
+		Files: int64(made.Files), Bytes: made.Bytes, RecoveryKey: len(recipients) > 1, Created: made.Created, MAC: mac})
+	if err := b.stream(ctx, rid, proto.BackupData, file, made.Size, made.SHA256, 0, "", o); err != nil {
 		b.log.Warn("백업 보내기 실패", "backup", project, "err", err)
-		_ = b.send(map[string]any{"type": "backup_sent", "rid": rid, "ok": false, "error": err.Error()})
+		_ = b.send(proto.BackupResult{Type: proto.BackupSent, RID: rid, Error: err.Error()})
 		return
 	}
 	b.log.Info("백업 보냄", "backup", project, "size", made.Size)
 }
 
-// stream은 파일을 조각(typ)으로 보낸다. 마지막 조각에 크기·SHA-256과 extra를 싣는다.
-func (b *backupRuntime) stream(ctx context.Context, rid, typ, file string, size int64, sum string, extra map[string]any, o *backupOut) error {
+// stream은 파일을 조각(typ)으로 보낸다. 마지막 조각에 크기·SHA-256과 (있으면) 만든 때·사본 표시를 싣는다.
+func (b *backupRuntime) stream(ctx context.Context, rid, typ, file string, size int64, sum string, created int64, mac string, o *backupOut) error {
 	f, err := os.Open(file)
 	if err != nil {
 		return err
@@ -376,12 +364,9 @@ func (b *backupRuntime) stream(ctx context.Context, rid, typ, file string, size 
 		if rerr != nil && !last {
 			return rerr
 		}
-		msg := map[string]any{"type": typ, "rid": rid, "seq": seq, "data": base64.StdEncoding.EncodeToString(buf[:n]), "last": last}
+		msg := proto.Backup{Type: typ, RID: rid, Seq: seq, Data: base64.StdEncoding.EncodeToString(buf[:n]), Last: last}
 		if last {
-			msg["size"], msg["sha256"] = size, sum
-			for k, v := range extra {
-				msg[k] = v
-			}
+			msg.Size, msg.SHA256, msg.Created, msg.MAC = size, sum, created, mac
 		}
 		if err := b.send(msg); err != nil {
 			return err
@@ -471,13 +456,9 @@ func (g *freeGuard) Write(p []byte) (int, error) {
 
 // pin: 되돌리기 전 백업이면 되돌릴 사본 파일 — 그 사본도 meta.KeepUntil까지 지우지 않는다.
 func (b *backupRuntime) store(rid string, src int64, project string, seq int64, data string, last bool, size int64, sum string, meta copyMeta, pin string) {
-	reply := func(t string, v map[string]any) {
-		v["type"], v["rid"] = t, rid
-		_ = b.send(v)
-	}
 	fail := func(err error) {
 		b.abortIn(rid)
-		reply("backup_stored", map[string]any{"ok": false, "error": err.Error()})
+		_ = b.send(proto.BackupResult{Type: proto.BackupStored, RID: rid, Error: err.Error()})
 	}
 	chunk, err := base64.StdEncoding.DecodeString(data)
 	if err != nil || len(chunk) > backupChunk {
@@ -535,7 +516,7 @@ func (b *backupRuntime) store(rid string, src int64, project string, seq int64, 
 	in.h.Write(chunk)
 	in.written += int64(len(chunk))
 	in.next++
-	reply("backup_ack", map[string]any{"seq": seq})
+	_ = b.send(proto.Backup{Type: proto.BackupAck, RID: rid, Seq: seq})
 	if !last {
 		return
 	}
@@ -576,7 +557,7 @@ func (b *backupRuntime) store(rid string, src int64, project string, seq int64, 
 	}
 	removed := prune(filepath.Dir(in.final))
 	b.log.Info("백업 받음", "backup", project, "from", src, "size", in.written, "pruned", removed)
-	reply("backup_stored", map[string]any{"ok": true, "name": filepath.Base(in.final), "size": in.written, "pruned": removed})
+	_ = b.send(proto.BackupResult{Type: proto.BackupStored, RID: rid, OK: true, Name: filepath.Base(in.final), Size: in.written, Pruned: int64(removed)})
 }
 
 func fileExists(ps ...string) bool {

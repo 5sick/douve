@@ -73,7 +73,9 @@ func ClassifySecurity(nodeID int64, e SecurityEvent, adminUsers []string) (sever
 	case "ssh_login":
 		return "warn", "ssh_login|" + n + f("user") + "|" + f("ip")
 	case "ssh_fail":
-		return "warn", "ssh_fail|" + n + f("ip")
+		// 서버마다 하나로 묶는다 (12-13): 인터넷의 무작위 시도는 IP가 매번 달라 IP별로는 끝없이 새 이슈·알림이 된다.
+		// 어느 IP였는지는 사건 기록과 이슈 요약(마지막 사건)에 남는다.
+		return "warn", "ssh_fail|" + n
 	case "sudo":
 		cmd, _, _ := strings.Cut(f("command"), " ") // 실행 파일 경로까지만 (인자가 달라도 같은 이슈)
 		sev := "warn"
@@ -108,6 +110,33 @@ func ClassifySecurity(nodeID int64, e SecurityEvent, adminUsers []string) (sever
 		return "warn", "port|" + n + f("listen")
 	}
 	return "info", e.Kind + "|" + n + e.Summary
+}
+
+// SecurityTodo는 이슈를 받은 사람이 무엇을 하면 되는지 한 줄이다 (화면·알림의 요약 바로 아래).
+func SecurityTodo(kind, severity, fingerprint string) string {
+	switch kind {
+	case "ssh_fail":
+		return "인터넷에서 비밀번호를 맞혀 보는 흔한 시도입니다. 보안 점검표에서 SSH 비밀번호 로그인이 꺼져 있으면 위험은 낮습니다. " +
+			"SSH를 내부망에서만 받으려면 점검표의 \"SSH 접속 범위 → 내부망만으로\"를 쓰세요"
+	case "ssh_login":
+		return "내가 한 접속이면 \"문제 없음\"을 누르세요. 모르는 접속이면 그 계정의 authorized_keys와 비밀번호를 바꾸고 출입 기록을 보세요"
+	case "sudo", "su":
+		return "내가 한 일이면 \"확인함\"이나 \"문제 없음\"을 누르세요. 모르는 일이면 그 계정의 비밀번호와 키를 바꾸고 출입 기록을 보세요"
+	case "account":
+		if strings.Contains(fingerprint, "|pkg|") {
+			return "자동 업데이트가 새 패키지용 계정·그룹을 만든 것입니다. 보통 그대로 두면 됩니다"
+		}
+		return "계정·그룹이 바뀌었습니다. 내가 한 일이 아니면 서버에서 getent passwd·getent group으로 확인하고 모르는 계정을 잠그세요"
+	case "file_changed":
+		if severity == "crit" {
+			return "내가 바꾼 게 아니면 그 파일을 열어 모르는 줄(키·sudo 권한·SSH 설정)을 지우고, 출입 기록에서 그 시각에 누가 들어왔는지 보세요"
+		}
+		return "내가 바꾼 게 아니면 그 파일의 내용을 확인하세요 (예약 작업·서비스 설정이면 무엇을 실행하는지)"
+	case "port_opened":
+		return "내가 띄운 앱이면 \"문제 없음\"을 누르세요. 모르면 서버에서 ss -ltnp로 어떤 프로그램인지 보세요. " +
+			"밖에 열 필요가 없으면 127.0.0.1에만 열고 Douve 서비스로 공개하세요"
+	}
+	return ""
 }
 
 var reAccountName = regexp.MustCompile(`name=([A-Za-z0-9_.-]+)`)
@@ -186,7 +215,7 @@ func (db *DB) IngestSecurity(ctx SecurityContext, events []SecurityEvent, now in
 					if sev == "crit" {
 						icon = "🚨 ["
 					}
-					notes = append(notes, icon+ctx.NodeName+"] "+e.Summary)
+					notes = append(notes, withTodo(icon+ctx.NodeName+"] "+e.Summary, SecurityTodo(e.Kind, sev, fp)))
 					status = "open"
 				case err != nil:
 					return err
@@ -213,7 +242,7 @@ func (db *DB) IngestSecurity(ctx SecurityContext, events []SecurityEvent, now in
 						if cur == "acked" {
 							tail = " (확인 후 다시 발생)"
 						}
-						notes = append(notes, "🛡️ ["+ctx.NodeName+"] "+e.Summary+tail)
+						notes = append(notes, withTodo("🛡️ ["+ctx.NodeName+"] "+e.Summary+tail, SecurityTodo(e.Kind, sev, fp)))
 					}
 				}
 			}
@@ -228,6 +257,14 @@ func (db *DB) IngestSecurity(ctx SecurityContext, events []SecurityEvent, now in
 		return nil, err
 	}
 	return notes, nil
+}
+
+// withTodo: 알림 문장 둘째 줄에 할 일 (여러 건을 묶어 보낼 때는 첫 줄만 쓴다).
+func withTodo(note, todo string) string {
+	if todo == "" {
+		return note
+	}
+	return note + "\n할 일: " + todo
 }
 
 // ResolveSecurityIssues: "확인함"(mode=ack) 또는 "문제 없음"(mode=ignore). 바뀐 개수.

@@ -36,6 +36,25 @@ type AgentStats struct {
 	// EdgeConns는 입구로 열려 있는 사용자 연결 수다. 연결마다 열린 파일·고루틴·메모리를 쓰므로
 	// Hub는 이 수만큼 누수 기준을 늘린다 (입구 서버에 사람이 많이 붙은 것을 누수로 알리지 않게).
 	EdgeConns int `json:"edge_conns,omitempty"`
+	// Edge는 입구 상태다 (입구 역할인 서버만). 입구가 따로 돌면 자원도 여기에 따로 담는다.
+	Edge *EdgeStats `json:"edge,omitempty"`
+}
+
+// EdgeStats는 입구 프로세스의 상태·자원이다.
+type EdgeStats struct {
+	Mode       string `json:"mode"` // edge(따로 도는 douve-edge) | agent(Agent 안)
+	Rev        int    `json:"rev,omitempty"`
+	Version    string `json:"version,omitempty"`
+	RSS        uint64 `json:"rss,omitempty"`
+	Swap       uint64 `json:"swap,omitempty"`
+	FDs        int    `json:"fds,omitempty"`
+	Goroutines int    `json:"goroutines,omitempty"`
+	Conns      int    `json:"conns,omitempty"`
+	Upgraded   int    `json:"upgraded,omitempty"` // 웹소켓 등 (입구를 다시 시작하면 끊긴다)
+	// UpdateWaiting: 새 입구 판이 있지만 웹소켓이 열려 있어 새벽 4시(그 서버 시각)를 기다리는 중
+	UpdateWaiting bool `json:"update_waiting,omitempty"`
+	// Error: 사람이 볼 문제 (따로 띄우지 못해 Agent 안에서 도는 중, 입구가 응답하지 않음, 새 판을 되돌림 등)
+	Error string `json:"error,omitempty"`
 }
 
 // SelfStats는 이 프로세스의 자원이다 (proc: /proc).

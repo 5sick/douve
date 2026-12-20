@@ -2,15 +2,60 @@
 //  - 화면에 앱·보관함이 보이고 스크립트 오류가 없다 (한국어·영어)
 //  - 브라우저 암호화(web/apps.js)가 Agent 형식과 같다: 브라우저가 봉인 → Agent 키로 풀림,
 //    다른 구현(vaultbox.py)이 봉인 → 브라우저가 풂
+//  - 앱 페이지의 최근 로그·다시 시작 버튼: 패스키 승인(가상 인증기에 시험 키) → Agent가 서명 확인 뒤 실행
 import { chromium } from 'playwright';
 import { execFileSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 
-const { BASE, SESSION, PUB, VAULT_KEY, VAULTBOX, SHOT } = process.env;
+const { BASE, SESSION, PUB, VAULT_KEY, VAULTBOX, SHOT, KEY, CALLS } = process.env;
 let failed = 0;
 const ok = (m) => console.log(`  ok   ${m}`);
 const bad = (m) => { console.log(`  FAIL ${m}`); failed++; };
 const py = (...a) => execFileSync('python3', [VAULTBOX, ...a]).toString().trim();
+
+// 셸 시험이 쓰던 소프트웨어 패스키(softkey.py)를 가상 인증기에 넣는다. 셸 시험이 모두 끝난 뒤라 서명 횟수가 앞서도 된다.
+async function addTestKey(ctx, page) {
+  const st = JSON.parse(readFileSync(KEY, 'utf8'));
+  const cdp = await ctx.newCDPSession(page);
+  await cdp.send('WebAuthn.enable');
+  const { authenticatorId } = await cdp.send('WebAuthn.addVirtualAuthenticator', {
+    options: { protocol: 'ctap2', transport: 'internal', hasResidentKey: true, hasUserVerification: true,
+               isUserVerified: true, automaticPresenceSimulation: true },
+  });
+  await cdp.send('WebAuthn.addCredential', { authenticatorId, credential: {
+    credentialId: Buffer.from(st.cid, 'hex').toString('base64'), isResidentCredential: true, rpId: 'localhost',
+    userHandle: Buffer.from('1').toString('base64'), signCount: st.count + 1000,
+    privateKey: st.pem.replace(/-----[^-]+-----|\s/g, ''),
+  } });
+}
+
+const calls = (name) => (existsSync(`${CALLS}/${name}.calls`) ? readFileSync(`${CALLS}/${name}.calls`, 'utf8').split('\n').filter(Boolean).length : 0);
+
+// 앱 페이지 상태 옆 아이콘 두 개: 최근 로그(창에 보임)·다시 시작(확인 창 → 승인 → 실행)
+async function logsAndRestart(ctx, page) {
+  await addTestKey(ctx, page);
+  const logs0 = calls('logs'), restart0 = calls('restart');
+  await page.locator('#app-logs').click();
+  await page.locator('#logs-dialog[open]').waitFor({ timeout: 15000 })
+    .then(() => ok('최근 로그: 승인 뒤 창이 열림'), async () => bad(`최근 로그 창 (${await page.locator('#msg').innerText()})`));
+  const text = await page.locator('#logs-output').innerText();
+  text.includes('e2e-log-line') && calls('logs') === logs0 + 1 ? ok('최근 로그: 서버의 로그 줄이 보임') : bad(`로그 ${text.slice(0, 200)}`);
+  (await page.locator('#logs-meta').innerText()).includes('다시 승인') ? ok('최근 로그: "다시 보려면 다시 승인" 안내') : bad('로그 안내');
+  if (SHOT) await page.screenshot({ path: SHOT.replace(/\.png$/, '-logs.png') });
+  await page.locator('#logs-close').click();
+  (await page.locator('#logs-output').innerText()) === '' && (await page.locator('#logs-dialog').getAttribute('open')) === null
+    ? ok('최근 로그: 닫으면 내용을 지움') : bad('로그 창 닫기');
+  // 다시 시작: 확인 창에서 취소하면 아무것도 안 함
+  page.once('dialog', (d) => d.dismiss());
+  await page.locator('#app-restart').click();
+  await page.waitForTimeout(500);
+  calls('restart') === restart0 ? ok('다시 시작: 확인 창에서 취소하면 실행 안 함') : bad('취소했는데 실행함');
+  page.once('dialog', (d) => d.accept());
+  await page.locator('#app-restart').click();
+  await page.waitForFunction(() => document.getElementById('msg').textContent.includes('다시 시작했습니다'), null, { timeout: 15000 })
+    .then(() => ok('다시 시작: 승인 뒤 완료 표시'), async () => bad(`다시 시작 (${await page.locator('#msg').innerText()})`));
+  calls('restart') === restart0 + 1 ? ok('다시 시작: 서버에서 한 번 실행') : bad(`다시 시작 호출 ${calls('restart') - restart0}번`);
+}
 
 const browser = await chromium.launch();
 try {
@@ -38,6 +83,7 @@ try {
       ['상태', '서비스', '비밀값', '백업', 'compose logs'].every((w) => view.includes(w)) ? ok('앱 페이지: 상태·서비스·비밀값·백업·명령')
         : bad(`앱 페이지 ${view.slice(0, 400)}`);
       (await page.locator('#app-terminal').getAttribute('href')).startsWith('/terminal?node=') ? ok('앱 페이지: 터미널 링크') : bad('터미널 링크');
+      if (KEY) await logsAndRestart(ctx, page);
       if (SHOT) await page.screenshot({ path: SHOT.replace(/\.png$/, '-app.png'), fullPage: true });
       await page.goto(`${BASE}/apps`);
       await page.locator('#apps .card', { hasText: 't1' }).waitFor({ timeout: 10000 });

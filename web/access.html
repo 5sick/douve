@@ -23,22 +23,30 @@
   <header class="top">
     <div>
       <h1>출입 기록</h1>
-      <div class="meta">서버에 누가 언제 들어왔는지 (SSH·sudo·계정·중요 파일·새 포트). 알림이 필요한 일은 보안 화면의 이슈로 갑니다.</div>
+      <div class="meta">누가 언제 어느 서버에 들어와 무엇을 했는지 한 목록으로: Douve로 들어온 일(웹 터미널·douve ssh·원격 화면·파일·앱 작업)과 서버에서 직접 일어난 일(SSH·sudo·계정·중요 파일·새 포트). 알림이 필요한 일은 보안 화면의 이슈로 갑니다.</div>
     </div>
   </header>
 
-  <div class="row"><h2>최근 기록</h2>
-    <select id="kind">
-      <option value="">전체</option>
-      <option value="ssh_login">SSH 로그인</option>
-      <option value="ssh_fail">SSH 실패</option>
-      <option value="sudo">sudo</option>
-      <option value="su">su</option>
-      <option value="account">계정 변경</option>
-      <option value="file_changed">파일 변경</option>
-      <option value="port_opened">새 포트</option>
-    </select></div>
-  <ul class="list" id="events"></ul>
+  <div class="filters">
+    <select id="f-node" aria-label="서버"><option value="">모든 서버</option></select>
+    <select id="f-who" aria-label="사람"><option value="">모든 사람</option></select>
+    <select id="f-kind" aria-label="종류">
+      <option value="">모든 종류</option>
+      <option value="douve">Douve로 들어옴</option>
+      <option value="file">파일</option>
+      <option value="change">앱·설정 변경</option>
+      <option value="server">서버에서 직접</option>
+      <option value="login">Douve 로그인</option>
+    </select>
+    <select id="f-days" aria-label="기간">
+      <option value="1">오늘</option>
+      <option value="7" selected>7일</option>
+      <option value="30">30일</option>
+    </select>
+    <input id="f-q" type="search" placeholder="찾기 (계정·파일·IP·내용)" autocomplete="off">
+  </div>
+  <ul class="list card" id="events"></ul>
+  <p><button id="more" type="button" hidden>더 보기</button></p>
 
   <p id="msg" class="msg" role="status"></p>
 </main>

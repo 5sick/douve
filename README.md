@@ -101,6 +101,11 @@ Add more servers from **Servers → Add server**: you get a one-line command; th
 nothing and takes its settings from the Hub. Non-interactive install:
 `sudo sh -s -- --mode public --domain douve.example.com --email you@example.com --yes`.
 
+**Updating:** `sudo douve-hub update` on the Hub server (or the same install command again). It checks the
+release signature, backs up the database, and goes back to the previous version by itself if the new one
+doesn't start. Your servers' agents then update from the Hub one at a time. `sudo douve-hub update --check`
+only tells you whether there is a newer version. Details in [docs/deploy.md](docs/deploy.md#upgrades).
+
 ## How it works
 
 ```
@@ -148,7 +153,7 @@ through Douve. If you need deep metrics, keep your monitoring stack; Douve aims 
   `tailscale serve`); allowed only for the server's own ports and names under your base domain.
 - Services support path-prefix routing, redirects, HTTPS upstreams (including self-signed), custom
   Host header and timeouts.
-- `douve-hub recovery-codes`, `douve-hub invite`, `douve-hub backup`, `douve-hub restore` for the
+- `douve-hub recovery-codes`, `douve-hub invite`, `douve-hub backup`, `douve-hub restore`, `douve-hub update` for the
   command line. Every command has `--help`.
 
 ## Building from source

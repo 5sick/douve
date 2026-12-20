@@ -1,6 +1,10 @@
 package main
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/5sick/douve/internal/actions"
+)
 
 // Hub(internal/actions)와 같은 값이어야 한다
 func TestAppActionNamesMatchHub(t *testing.T) {
@@ -11,6 +15,12 @@ func TestAppActionNamesMatchHub(t *testing.T) {
 		t.Fatal(uninstallAction)
 	}
 	if got := deployAction("nextcloud"); got != "app-deploy:nextcloud" {
+		t.Fatal(got)
+	}
+	if got := actions.Restart(actions.AppTarget("alice", "blog")); got != "app-restart:alice/blog" {
+		t.Fatal(got)
+	}
+	if got := actions.Logs(actions.AppTarget("", "blog")); got != "app-logs:blog" {
 		t.Fatal(got)
 	}
 	got := revealAction("nextcloud.mysql_password", "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8")

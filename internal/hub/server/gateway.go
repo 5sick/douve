@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -18,6 +19,7 @@ import (
 	"github.com/5sick/douve/internal/hub/cluster"
 	"github.com/5sick/douve/internal/hub/live"
 	"github.com/5sick/douve/internal/hub/store"
+	"github.com/5sick/douve/internal/proto"
 )
 
 // Agent WebSocket 게이트웨이 (/api/agent/connect). 프로토콜은 C++ Hub와 같다.
@@ -75,11 +77,60 @@ type gateway struct {
 	conns    map[int64]*agentConn
 	handlers map[string]agentHandler // 정확한 type
 	prefixes map[string]agentHandler // "term_" 같은 접두사
+	typed    map[string]typedHandler // 접두사, internal/proto struct로 바로 읽는 갈래 (터미널 출력·파일 조각처럼 크고 잦은 것)
+	exact    map[string]exactHandler // 정확한 type, internal/proto struct로 읽는 메시지 (onAgentMsg)
+}
+
+// exactHandler는 raw를 proto struct로 읽어 처리한다. 읽은 type이 kind가 아니면 처리하지 않고 handled false.
+type exactHandler func(nodeID int64, raw []byte) (reply any, handled bool)
+
+// onAgentMsg는 type이 kind인 Agent 메시지를 proto struct(T)로 읽어 h에 넘긴다. 돌려준 값이 있으면 그 Agent에 보낸다.
+// 필드 하나의 형식이 틀린 메시지(예: 숫자 자리에 문자열)는 그 필드만 0으로 두고 처리한다 — 예전 map 읽기와 같다.
+func onAgentMsg[T any, P interface {
+	*T
+	proto.Msg
+}](s *Server, kind string, h func(nodeID int64, m P) any) {
+	s.gw.exact[kind] = func(nodeID int64, raw []byte) (any, bool) {
+		var m T
+		if err := json.Unmarshal(raw, &m); err != nil {
+			var te *json.UnmarshalTypeError
+			if !errors.As(err, &te) {
+				return nil, false
+			}
+		}
+		if P(&m).MsgType() != kind {
+			return nil, false
+		}
+		return h(nodeID, &m), true
+	}
+}
+
+// typedHandler는 raw를 proto struct로 한 번만 읽는다. 읽은 type이 자기 갈래가 아니면 아무것도 하지 않고 false
+// (그러면 예전처럼 map으로 읽어 다른 처리기로 보낸다).
+type typedHandler func(nodeID int64, raw []byte) bool
+
+// peekType은 raw에서 "type":"..."을 찾아 값을 돌려준다. 안쪽 객체의 type일 수도 있으므로 힌트로만 쓴다
+// (처리기가 struct로 읽은 진짜 type을 다시 확인한다).
+func peekType(raw []byte) string {
+	i := bytes.Index(raw, []byte(`"type":"`))
+	if i < 0 {
+		return ""
+	}
+	rest := raw[i+8:]
+	j := bytes.IndexByte(rest, '"')
+	if j < 0 || j > 64 {
+		return ""
+	}
+	return string(rest[:j])
 }
 
 func newGateway() *gateway {
-	return &gateway{conns: map[int64]*agentConn{}, handlers: map[string]agentHandler{}, prefixes: map[string]agentHandler{}}
+	return &gateway{conns: map[int64]*agentConn{}, handlers: map[string]agentHandler{}, prefixes: map[string]agentHandler{},
+		typed: map[string]typedHandler{}, exact: map[string]exactHandler{}}
 }
+
+// onAgentTyped는 접두사 갈래를 proto struct로 읽는 처리기를 등록한다 (map으로 한 번 더 읽지 않는다).
+func (s *Server) onAgentTyped(prefix string, h typedHandler) { s.gw.typed[prefix] = h }
 
 // onAgent는 Agent 메시지 처리기를 등록한다. kind가 "_"로 끝나면 접두사.
 func (s *Server) onAgent(kind string, h agentHandler) {
@@ -190,12 +241,14 @@ func (s *Server) agentConnect(w http.ResponseWriter, r *http.Request) {
 		if typ != websocket.MessageText {
 			continue
 		}
-		msg, ok := parseAgentMsg(raw)
-		if !ok {
-			a.reject("잘못된 메시지")
-			return
+		if !s.agentDispatchTyped(a, raw) {
+			msg, ok := parseAgentMsg(raw)
+			if !ok {
+				a.reject("잘못된 메시지")
+				return
+			}
+			s.agentDispatch(a, msg, raw)
 		}
-		s.agentDispatch(a, msg, raw)
 		// 접속 유지 기록은 1분에 한 번만 DB에
 		if t := s.now(); t-lastTouch >= 60 {
 			_ = store.TouchNode(s.db, a.nodeID, a.ip, "", t)
@@ -462,6 +515,39 @@ func (s *Server) rolloutNext(r *rolloutState, rel *cluster.Release) {
 	s.offerUpdate(pick, picked, picked.AgentVersion, rel)
 }
 
+// agentDispatchTyped는 proto struct로 읽는 갈래면 처리하고 true. 아니면(또는 읽지 못하면) false.
+func (s *Server) agentDispatchTyped(a *agentConn, raw []byte) (done bool) {
+	if len(raw) > maxAgentMessage {
+		return false
+	}
+	kind := peekType(raw)
+	if h := s.gw.exact[kind]; h != nil {
+		defer func() {
+			if v := recover(); v != nil {
+				s.log.Error("Agent 메시지 처리 실패", "node", a.nodeID, "type", kind, "panic", v)
+				done = true
+			}
+		}()
+		reply, ok := h(a.nodeID, raw)
+		if ok && reply != nil {
+			_ = a.send(reply)
+		}
+		return ok
+	}
+	for p, h := range s.gw.typed {
+		if strings.HasPrefix(kind, p) {
+			defer func() {
+				if v := recover(); v != nil {
+					s.log.Error("Agent 메시지 처리 실패", "node", a.nodeID, "type", kind, "panic", v)
+					done = true
+				}
+			}()
+			return h(a.nodeID, raw)
+		}
+	}
+	return false
+}
+
 func (s *Server) agentDispatch(a *agentConn, msg obj, raw []byte) {
 	defer func() { // 메시지 하나의 처리 실패가 접속을 끊지 않도록
 		if v := recover(); v != nil {
@@ -470,6 +556,12 @@ func (s *Server) agentDispatch(a *agentConn, msg obj, raw []byte) {
 	}()
 	kind := msg.str("type")
 	h := s.gw.handlers[kind]
+	if eh := s.gw.exact[kind]; h == nil && eh != nil { // type 힌트가 틀렸던 메시지 (예전 Agent의 map은 키가 정렬돼 안쪽 type이 앞설 수 있다)
+		if reply, _ := eh(a.nodeID, raw); reply != nil {
+			_ = a.send(reply)
+		}
+		return
+	}
 	if h == nil {
 		for p, ph := range s.gw.prefixes {
 			if strings.HasPrefix(kind, p) {
@@ -528,9 +620,13 @@ const (
 
 // agentOverLimit은 Agent 자원이 누수 기준을 넘었는지다.
 func agentOverLimit(a *live.AgentStats) bool {
-	c := a.EdgeConns
-	return a.FDs > agentMaxFDs+perEdgeConnFDs*c || a.Goroutines > agentMaxGoroutines+perEdgeConnGor*c ||
-		a.RSS+a.Swap > agentMaxMemory+perEdgeConnMemory*c
+	return overLimit(a.FDs, a.Goroutines, a.RSS+a.Swap, a.EdgeConns)
+}
+
+// overLimit: 입구 연결 c개만큼 기준을 늘린다. 따로 도는 입구도 같은 기준 (평소 입구만 도는 프로세스는 Agent보다 작다).
+func overLimit(fds, goroutines, mem, c int64) bool {
+	return fds > agentMaxFDs+perEdgeConnFDs*c || goroutines > agentMaxGoroutines+perEdgeConnGor*c ||
+		mem > agentMaxMemory+perEdgeConnMemory*c
 }
 
 // agentAlerts: Agent 자신의 자원이 기준을 넘으면 알림 (11-29: docker 연결 누수가 2주 동안 보이지 않았다)
@@ -551,6 +647,17 @@ func (s *Server) agentAlerts(desired map[int64]cluster.Conditions) {
 			}
 			c.Rules["agent:resources"] = fmt.Sprintf("Douve Agent 자원 이상: 메모리 %dMB(스왑 %dMB), 열린 파일 %d, 고루틴 %d%s — "+
 				"누수일 수 있습니다. 임시로 sudo systemctl restart douve-agent", (a.RSS+a.Swap)>>20, a.Swap>>20, a.FDs, a.Goroutines, conns)
+		}
+		e := a.Edge
+		if e == nil {
+			continue
+		}
+		if e.Mode == "edge" && overLimit(e.FDs, e.Goroutines, e.RSS+e.Swap, e.Conns) {
+			c.Rules["edge:resources"] = fmt.Sprintf("Douve 입구 자원 이상: 메모리 %dMB(스왑 %dMB), 열린 파일 %d, 고루틴 %d, 입구 연결 %d — "+
+				"누수일 수 있습니다. 임시로 sudo systemctl restart douve-edge (열린 웹소켓이 끊깁니다)", (e.RSS+e.Swap)>>20, e.Swap>>20, e.FDs, e.Goroutines, e.Conns)
+		}
+		if e.Error != "" {
+			c.Rules["edge:process"] = "Douve 입구: " + e.Error
 		}
 	}
 }

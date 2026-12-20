@@ -502,6 +502,76 @@ function initPaste() {
   $('paste-cancel').addEventListener('click', () => { dlg.close(); pasteText = ''; term.focus(); });
 }
 
+// ---------- 명령 (자주 쓰는 명령 넣기, commands.js) ----------
+// 고르면 터미널에 한 줄로 넣기만 한다 (줄바꿈 없음 → 실행은 사람이 Enter로).
+
+function initCommands(nodeId, withApps) {
+  const dlg = $('cmds-dialog');
+  const mk = (tag, props = {}, kids = []) => { const e = Object.assign(document.createElement(tag), props); e.append(...kids); return e; };
+  const put = (cmd) => {
+    if (!ws || ws.readyState !== WebSocket.OPEN) { show('터미널이 연결되어 있지 않습니다.'); return; }
+    dlg.close();
+    term.paste(oneLineCommand(cmd));
+    term.focus();
+  };
+  const row = ([label, cmd], extra) => {
+    const go = mk('button', { type: 'button', className: 'small', textContent: window.t('넣기') });
+    go.addEventListener('click', () => put(cmd));
+    const code = mk('code', { textContent: cmd });
+    code.dataset.noI18n = '';
+    const name = mk('div', { className: 'meta', textContent: label });
+    return mk('li', {}, [mk('div', { className: 'li-row nowrap' }, [mk('div', { className: 'cmd' }, [name, code]), ...(extra || []), go])]);
+  };
+  const section = (title, items, note) => mk('div', { className: 'stack' }, [
+    mk('strong', { textContent: title }, note ? [' ', note] : []), mk('ul', { className: 'list' }, items)]);
+  let apps = null; // 이 서버의 앱 (한 번만 읽는다)
+
+  async function render() {
+    const parts = [];
+    if (withApps && apps === null) {
+      try {
+        const d = await api('/api/compose');
+        apps = ((d.nodes || []).find((n) => n.id === nodeId) || {}).apps || [];
+      } catch (_) { apps = []; } // 권한이 없거나 못 읽으면 앱 명령만 빠진다
+    }
+    for (const a of apps || []) {
+      const who = mk('span', { className: 'meta', textContent: a.owner ? `${a.name} (${a.owner})` : a.name });
+      who.dataset.noI18n = '';
+      parts.push(section(window.t('앱'), appCommands(a).filter(([l, c]) => c && l !== '설정 파일') // 파일 경로는 명령이 아니다
+        .map(([l, c]) => row([window.t(l), c])), who));
+    }
+    parts.push(section(window.t('서버'), SERVER_COMMANDS.map(([l, c]) => row([window.t(l), c]))));
+    const mine = myCommands();
+    const here = mine.filter((x) => x.node == null || x.node === nodeId);
+    if (here.length) {
+      parts.push(section(window.t('내 명령'), here.map((x) => {
+        const del = mk('button', { type: 'button', className: 'small', textContent: window.t('지우기') });
+        del.addEventListener('click', () => { saveMyCommands(myCommands().filter((y) => !(y.cmd === x.cmd && y.node === x.node))); render(); });
+        const label = x.label || (x.node == null ? window.t('모든 서버') : window.t('이 서버만'));
+        return row([label, x.cmd], [del]);
+      })));
+    }
+    $('cmds-list').replaceChildren(...parts);
+  }
+
+  $('term-cmds').hidden = false;
+  $('term-cmds').addEventListener('click', () => { render(); dlg.showModal(); });
+  $('cmds-close').addEventListener('click', () => { dlg.close(); term.focus(); });
+  $('cmds-form').addEventListener('submit', (e) => {
+    e.preventDefault();
+    const cmd = oneLineCommand($('cmds-cmd').value);
+    if (!cmd) return;
+    const node = $('cmds-here').checked ? nodeId : null;
+    const list = myCommands().filter((x) => !(x.cmd === cmd && x.node === node));
+    if (list.length >= MY_COMMANDS_MAX) { show('내 명령은 50개까지입니다.'); return; }
+    list.push({ label: $('cmds-label').value.trim().slice(0, 60), cmd, node });
+    if (!saveMyCommands(list)) { show('이 브라우저에 저장할 수 없습니다.'); return; }
+    $('cmds-cmd').value = '';
+    $('cmds-label').value = '';
+    render();
+  });
+}
+
 // ---------- 폰 키 줄 (터치 화면) ----------
 // 화면 키보드에 없는 키: Esc, Tab, Ctrl(다음 글자 한 번), 화살표, 자주 쓰는 기호.
 
@@ -794,6 +864,7 @@ async function initLive() {
   initPaste();
   initClipboard();
   initKeyRow();
+  initCommands(nodeId, !node.member);
   if (!node.member) { // 파일 전송은 서버 작업이라 일반 사용자에게는 없다 (douve ssh의 scp를 쓴다)
     initFiles(nodeId, () => sel.value);
     initDrop(nodeId, () => sel.value);

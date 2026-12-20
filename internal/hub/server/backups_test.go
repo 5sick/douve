@@ -75,7 +75,7 @@ func TestBackupRelay(t *testing.T) {
 	// 다른 노드가 보낸 조각·확인은 무시 (받는 노드가 앱 서버인 척)
 	dst.send(map[string]any{"type": "backup_data", "rid": rid, "seq": 1, "data": "BBBB", "last": true})
 	dst.send(map[string]any{"type": "backup_ack", "rid": rid, "seq": 0})
-	if a := src.readType("backup_ack"); a["seq"].(float64) != 0 {
+	if a := src.readType("backup_ack"); a["type"] != "backup_ack" || a["rid"] != rid || a["seq"] != nil { // seq 0은 빠진다 (omitempty)
 		t.Fatal(a)
 	}
 	src.send(map[string]any{"type": "backup_data", "rid": rid, "seq": 1, "data": "CCCC", "last": true, "size": 10, "sha256": "ab"})

@@ -128,3 +128,61 @@ func TestUnitEscapesGuard(t *testing.T) {
 		t.Error(u)
 	}
 }
+
+// 입구 유닛: 가드는 root로(+) Agent 상태 디렉터리의 기록을 보고, 입구는 임시 계정·포트 권한 하나로 돈다.
+func TestEdgeUnit(t *testing.T) {
+	bin := EdgeBinary("/usr/local/bin/douve-agent")
+	if bin != "/usr/local/bin/douve-edge" {
+		t.Fatal(bin)
+	}
+	u := EdgeUnit(bin)
+	var line string
+	for _, l := range strings.Split(u, "\n") {
+		if strings.HasPrefix(l, "ExecStartPre=") {
+			line = l
+		}
+	}
+	if !strings.HasPrefix(line, "ExecStartPre=+-/bin/sh -c '") || !strings.HasSuffix(line, "'") {
+		t.Fatal(line)
+	}
+	body := strings.TrimSuffix(strings.TrimPrefix(line, "ExecStartPre=+-/bin/sh -c '"), "'")
+	if strings.Contains(body, "'") || strings.Contains(body, "%") {
+		t.Error("스크립트에 작은따옴표나 %")
+	}
+	if regexp.MustCompile(`(^|[^$])\$([^$]|$)`).MatchString(strings.ReplaceAll(body, "$$", "")) {
+		t.Error("systemd가 펼칠 $가 남음: ", body)
+	}
+	if strings.ReplaceAll(body, "$$", "$") != guardScriptFor(bin, StateDir, EdgePendingFile, EdgeBadFile) {
+		t.Error("스크립트가 바뀜")
+	}
+	for _, want := range []string{
+		"\nExecStart=/usr/local/bin/douve-edge edge\n", "\nDynamicUser=yes\n",
+		"\nAmbientCapabilities=CAP_NET_BIND_SERVICE\n", "\nCapabilityBoundingSet=CAP_NET_BIND_SERVICE\n",
+		"\nStateDirectory=douve-edge\n", "\nRuntimeDirectory=douve-edge\n", "\nStartLimitIntervalSec=0\n",
+	} {
+		if !strings.Contains(u, want) {
+			t.Errorf("%q 없음", strings.TrimSpace(want))
+		}
+	}
+}
+
+// 입구 업데이트 기록도 Agent와 같은 가드로 되돌린다.
+func TestEdgeGuardRollsBack(t *testing.T) {
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "douve-edge")
+	os.WriteFile(bin, []byte("new"), 0o755)
+	os.WriteFile(bin+".prev", []byte("old"), 0o755)
+	os.WriteFile(filepath.Join(dir, EdgePendingFile), []byte("{}"), 0o600)
+	script := guardScriptFor(bin, dir, EdgePendingFile, EdgeBadFile)
+	for i := 0; i < 4; i++ {
+		if out, err := exec.Command("/bin/sh", "-c", script).CombinedOutput(); err != nil {
+			t.Fatal(err, string(out))
+		}
+	}
+	if b, _ := os.ReadFile(bin); string(b) != "old" {
+		t.Fatalf("되돌리지 않음 %q", b)
+	}
+	if _, err := os.Stat(filepath.Join(dir, EdgeBadFile)); err != nil {
+		t.Fatal("되돌린 기록 없음")
+	}
+}

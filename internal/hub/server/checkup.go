@@ -9,6 +9,7 @@ import (
 	"github.com/5sick/douve/internal/actions"
 	"github.com/5sick/douve/internal/hub/cluster"
 	"github.com/5sick/douve/internal/hub/store"
+	"github.com/5sick/douve/internal/proto"
 	"github.com/5sick/douve/internal/termauth"
 )
 
@@ -82,8 +83,8 @@ func (j *jobBook) view(rid string, userID int64) (map[string]any, bool) {
 	if !ok || v["user_id"] != userID {
 		return nil, false
 	}
-	if v["done"] == true && v["op"] == "reveal" {
-		delete(j.jobs, rid) // 값 보기 결과는 한 번만 내준다
+	if v["done"] == true && (v["op"] == "reveal" || v["op"] == "logs") {
+		delete(j.jobs, rid) // 값 보기·로그 결과는 한 번만 내준다 (Hub 메모리에 남겨 두지 않는다)
 	}
 	out := map[string]any{}
 	for k, x := range v {
@@ -131,10 +132,10 @@ func (s *Server) ingestCheckup(nodeID int64, msg obj, _ []byte) any {
 	return nil
 }
 
-func (s *Server) ingestCheckupFixed(nodeID int64, msg obj, _ []byte) any {
-	ok := msg.boolOr("ok", false)
-	f, found := s.jobs.finish(msg.str("rid"), nodeID, map[string]any{"ok": ok,
-		"message": store.Clip(msg.str("message"), 300), "error": store.Clip(msg.str("error"), 300)})
+func (s *Server) ingestCheckupFixed(nodeID int64, msg *proto.CheckupFixReply) any {
+	ok := msg.OK
+	f, found := s.jobs.finish(msg.RID, nodeID, map[string]any{"ok": ok,
+		"message": store.Clip(msg.Message, 300), "error": store.Clip(msg.Error, 300)})
 	if !found {
 		return nil
 	}
@@ -142,9 +143,9 @@ func (s *Server) ingestCheckupFixed(nodeID int64, msg obj, _ []byte) any {
 	if n, err := store.FindNode(s.db, nodeID); err == nil {
 		name = n.Name
 	}
-	ev, what := "checkup_fix_failed", msg.str("error")
+	ev, what := "checkup_fix_failed", msg.Error
 	if ok {
-		ev, what = "checkup_fixed", msg.str("message")
+		ev, what = "checkup_fixed", msg.Message
 	}
 	userID, _ := f["user_id"].(int64)
 	check, _ := f["check"].(string)
@@ -153,8 +154,8 @@ func (s *Server) ingestCheckupFixed(nodeID int64, msg obj, _ []byte) any {
 }
 
 func (s *Server) checkupRoutes() {
-	s.onAgent("checkup", s.ingestCheckup)
-	s.onAgent("checkup_fixed", s.ingestCheckupFixed)
+	s.onAgent(proto.CheckupResults, s.ingestCheckup) // 결과는 Agent 쪽 형식이라 느슨하게 읽는다
+	onAgentMsg(s, proto.CheckupFixed, s.ingestCheckupFixed)
 
 	s.route("GET /api/checkup", Operator, 0, func(w http.ResponseWriter, r *req) {
 		nodes, _ := store.ListNodes(s.db)
@@ -184,7 +185,7 @@ func (s *Server) checkupRoutes() {
 			writeError(w, 404, "노드를 찾을 수 없습니다")
 			return
 		}
-		if !s.sendAgent(id, map[string]string{"type": "checkup_run"}) {
+		if !s.sendAgent(id, proto.Checkup{Type: proto.CheckupRun}) {
 			writeError(w, 409, "서버가 Douve에 접속해 있지 않습니다")
 			return
 		}
@@ -241,7 +242,7 @@ func (s *Server) checkupRoutes() {
 		}
 		rid := store.RandomToken(12)
 		s.jobs.put(rid, map[string]any{"node_id": t.NodeID, "user_id": r.Session.UserID, "check": t.Check, "done": false})
-		if !s.sendAgent(t.NodeID, map[string]any{"type": "checkup_fix", "rid": rid, "check": t.Check, "auth": t.Auth}) {
+		if !s.sendAgent(t.NodeID, proto.Checkup{Type: proto.CheckupFix, RID: rid, Check: t.Check, Auth: t.Auth}) {
 			writeError(w, 409, "서버가 Douve에 접속해 있지 않습니다")
 			return
 		}

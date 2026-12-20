@@ -29,6 +29,7 @@ import (
 
 	"github.com/5sick/douve/internal/actions"
 	"github.com/5sick/douve/internal/hub/store"
+	"github.com/5sick/douve/internal/proto"
 	"github.com/5sick/douve/internal/termauth"
 	"github.com/5sick/douve/internal/version"
 )
@@ -193,7 +194,7 @@ func (s *Server) cliRoutes() {
 	})
 
 	s.cli.logins, s.cli.reqs, s.cli.open = map[string]*cliLogin{}, map[string]*sshRequest{}, map[int64]int{}
-	s.onAgent("ssh_", s.sshFromAgent)
+	onAgentMsg(s, proto.SSHError, s.sshFromAgent)
 	for p, f := range map[string]string{"/cli": "approve.html", "/ssh-approve": "approve.html"} {
 		s.mux.Handle("GET "+p, page(f, false))
 	}
@@ -450,16 +451,13 @@ func (s *Server) sshRequestCreate(w http.ResponseWriter, r *http.Request) {
 		"user": user, "fingerprint": actions.KeyHash(key), "expires_in": sshRequestTTL})
 }
 
-func (s *Server) sshFromAgent(nodeID int64, msg obj, _ []byte) any {
-	if msg.str("type") != "ssh_error" {
-		return nil
-	}
+func (s *Server) sshFromAgent(nodeID int64, msg *proto.SSH) any {
 	s.cli.mu.Lock()
-	q := s.cli.reqs[msg.str("sid")]
+	q := s.cli.reqs[msg.SID]
 	s.cli.mu.Unlock()
 	if q != nil && q.nodeID == nodeID {
 		select {
-		case q.errc <- store.Clip(msg.str("error"), 300):
+		case q.errc <- store.Clip(msg.Error, 300):
 		default:
 		}
 	}
@@ -536,7 +534,7 @@ func (s *Server) sshStream(w http.ResponseWriter, r *http.Request) {
 	token, sw := s.newStream(q.nodeID)
 	defer close(sw.done)
 	defer s.dropStream(token)
-	if !s.sendAgent(q.nodeID, map[string]any{"type": "ssh_open", "sid": q.id, "user": q.user, "key": q.key, "auth": q.auth, "stream": token}) {
+	if !s.sendAgent(q.nodeID, proto.SSH{Type: proto.SSHOpen, SID: q.id, User: q.user, Key: q.key, Auth: q.auth, Stream: token}) {
 		fail("서버가 Douve에 접속해 있지 않습니다")
 		return
 	}

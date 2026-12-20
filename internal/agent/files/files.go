@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/5sick/douve/internal/actions"
+	"github.com/5sick/douve/internal/proto"
 	"hash"
 	"io"
 	"log/slog"
@@ -29,7 +30,8 @@ import (
 const (
 	MaxSize   = 100 << 20 // 한 번에 100MB
 	chunk     = 192 << 10 // 내려받기 조각 (base64 후 256KB, WebSocket 1MB 제한 안)
-	ackEvery  = 1 << 20   // 올리기: 1MB마다 받았다고 알림 (브라우저가 그만큼씩 보낸다)
+	ackEvery  = 1 << 20   // 올리기: 기본 1MB마다 받았다고 알림 (Hub가 ack_every로 더 작게 정할 수 있다)
+	ackMin    = 16 << 10
 	idleLimit = 2 * time.Minute
 )
 
@@ -62,6 +64,7 @@ type transfer struct {
 	hash  hash.Hash
 	got   int64
 	acked int64
+	ackN  int64         // 이만큼 쓸 때마다 file_ack
 	done  chan struct{} // 쓰는 프로세스가 끝남
 
 	// 받은 조각은 줄에 넣고 따로 쓴다: 디스크가 멈춰도 Hub 메시지를 읽는 쪽(Agent 연결 전체)은 막히지 않는다.
@@ -104,10 +107,27 @@ type Manager struct {
 
 	mu     sync.Mutex
 	active map[string]*transfer
+	gets   map[string]*download
+}
+
+// download은 진행 중인 내려받기. Hub가 window를 주면(새 Hub) 브라우저에 보낸 만큼(file_window)만 앞서 보낸다:
+// 느린 브라우저 때문에 Hub가 이 Agent 연결 전체(터미널·다른 전송)를 기다리지 않게.
+type download struct {
+	mu        sync.Mutex
+	acked     int64
+	cancelled bool
+	wake      chan struct{} // 확인·취소 알림 (1칸)
+}
+
+func (d *download) poke() {
+	select {
+	case d.wake <- struct{}{}:
+	default:
+	}
 }
 
 func NewManager(log *slog.Logger, send func() Sender, allowed func(string) bool) *Manager {
-	return &Manager{log: log, send: send, allowed: allowed, euid: os.Geteuid(), active: map[string]*transfer{}}
+	return &Manager{log: log, send: send, allowed: allowed, euid: os.Geteuid(), active: map[string]*transfer{}, gets: map[string]*download{}}
 }
 
 func (m *Manager) emit(v any) {
@@ -118,7 +138,7 @@ func (m *Manager) emit(v any) {
 
 func (m *Manager) fail(sid string, err error) {
 	m.log.Warn("파일 전송 실패", "sid", sid, "err", err)
-	m.emit(map[string]any{"type": "file_error", "sid": sid, "error": err.Error()})
+	m.emit(proto.File{Type: proto.FileError, SID: sid, Error: err.Error()})
 }
 
 // command는 그 계정으로 sh 스크립트를 실행한다. 입출력은 소켓 쌍이다 (파이프는 SELinux에서 systemd-run
@@ -165,8 +185,9 @@ func (m *Manager) check(sid, account, path string) error {
 	return ValidPath(path)
 }
 
-// Put은 올리기를 시작한다. 이어서 Chunk·End가 온다.
-func (m *Manager) Put(sid, account, path string, size int64, sha string) {
+// Put은 올리기를 시작한다. 이어서 Chunk·End가 온다. ack는 Hub가 바라는 받았다고 알리는 간격(0이면 1MB):
+// 새 Hub는 작게 잡아 Agent 연결에 쌓이는 올리기 양을 줄인다 (느린 링크에서 터미널 입력이 그 뒤에 밀리지 않게).
+func (m *Manager) Put(sid, account, path string, size int64, sha string, ack int64) {
 	if err := m.check(sid, account, path); err != nil {
 		m.fail(sid, err)
 		return
@@ -194,7 +215,7 @@ func (m *Manager) Put(sid, account, path string, size int64, sha string) {
 	outDone := make(chan struct{})
 	go func() { _, _ = io.Copy(&errOut, cmd.StdoutReader()); close(outDone) }()
 	t := &transfer{sid: sid, user: account, path: path, tmp: tmp, size: size, sha: sha, cmd: cmd, stdin: stdin,
-		hash: sha256.New(), lastSeen: time.Now(), done: make(chan struct{}),
+		hash: sha256.New(), lastSeen: time.Now(), done: make(chan struct{}), ackN: ackEvery,
 		in: make(chan []byte, queueChunks), written: make(chan struct{})}
 	m.mu.Lock()
 	if _, dup := m.active[sid]; dup || len(m.active) >= 8 {
@@ -203,6 +224,9 @@ func (m *Manager) Put(sid, account, path string, size int64, sha string) {
 		_ = cmd.Process.Kill()
 		m.fail(sid, errors.New("동시 전송이 너무 많습니다"))
 		return
+	}
+	if ack > 0 {
+		t.ackN = min(max(ack, ackMin), ackEvery)
 	}
 	m.active[sid] = t
 	m.mu.Unlock()
@@ -216,7 +240,7 @@ func (m *Manager) Put(sid, account, path string, size int64, sha string) {
 		close(t.done)
 	}()
 	m.log.Info("파일 올리기 시작", "sid", sid, "user", account, "path", path, "size", size)
-	m.emit(map[string]any{"type": "file_ready", "sid": sid})
+	m.emit(proto.File{Type: proto.FileReady, SID: sid, AckEvery: t.ackN})
 }
 
 func (m *Manager) get(sid string) *transfer {
@@ -275,9 +299,9 @@ func (m *Manager) write(t *transfer) {
 		}
 		_, _ = t.hash.Write(data)
 		t.got += int64(len(data))
-		if t.got-t.acked >= ackEvery || t.got == t.size {
+		if t.got-t.acked >= t.ackN || t.got == t.size {
 			t.acked = t.got
-			m.emit(map[string]any{"type": "file_ack", "sid": t.sid, "bytes": t.got})
+			m.emit(proto.File{Type: proto.FileAck, SID: t.sid, Bytes: t.got})
 		}
 	}
 }
@@ -324,7 +348,7 @@ func (m *Manager) End(sid string) {
 	}
 	m.drop(sid)
 	m.log.Info("파일 올리기 완료", "sid", sid, "user", t.user, "path", t.path, "size", t.size)
-	m.emit(map[string]any{"type": "file_done", "sid": sid, "size": t.size, "sha256": sum})
+	m.emit(proto.File{Type: proto.FileDone, SID: sid, Size: t.size, SHA256: sum})
 }
 
 // abort는 올리기를 멈추고 임시 파일을 지운다.
@@ -352,7 +376,56 @@ func (m *Manager) Cancel(sid string) {
 	if t := m.get(sid); t != nil {
 		m.abort(t, errors.New("취소됨"))
 	}
+	m.mu.Lock()
+	d := m.gets[sid]
+	m.mu.Unlock()
+	if d != nil {
+		d.mu.Lock()
+		d.cancelled = true
+		d.mu.Unlock()
+		d.poke()
+	}
 }
+
+// Window는 Hub가 브라우저에 보낸 양 (내려받기 흐름 제어). Hub 메시지를 읽는 쪽에서 불리므로 기다리지 않는다.
+func (m *Manager) Window(sid string, bytes int64) {
+	m.mu.Lock()
+	d := m.gets[sid]
+	m.mu.Unlock()
+	if d == nil {
+		return
+	}
+	d.mu.Lock()
+	if bytes > d.acked {
+		d.acked = bytes
+	}
+	d.mu.Unlock()
+	d.poke()
+}
+
+// waitWindow는 보낸 양 - 확인된 양이 window 안이 될 때까지 기다린다. 취소·시간 초과면 오류.
+func (d *download) waitWindow(ctx context.Context, sent, window int64) error {
+	for {
+		d.mu.Lock()
+		cancelled, acked := d.cancelled, d.acked
+		d.mu.Unlock()
+		if cancelled {
+			return errCancelled
+		}
+		if sent-acked <= window {
+			return nil
+		}
+		select {
+		case <-d.wake:
+		case <-ctx.Done():
+			return errors.New("시간 초과")
+		case <-time.After(idleLimit):
+			return errors.New("브라우저가 받지 않습니다 (시간 초과)")
+		}
+	}
+}
+
+var errCancelled = errors.New("취소됨")
 
 // ReapIdle은 오래 멈춘 올리기를 정리한다 (주기적으로 호출).
 func (m *Manager) ReapIdle() {
@@ -370,13 +443,23 @@ func (m *Manager) ReapIdle() {
 }
 
 // Get은 내려받기: 그 계정 권한으로 읽어 조각으로 보낸다. 끝에 크기·SHA-256.
-func (m *Manager) Get(sid, account, path string) {
+// window > 0이면 Hub가 확인한 양(Window)보다 window바이트 넘게 앞서지 않는다 (0: 예전 Hub, 흐름 제어 없음).
+func (m *Manager) Get(sid, account, path string, window int64) {
 	if err := m.check(sid, account, path); err != nil {
 		m.fail(sid, err)
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
 	defer cancel()
+	d := &download{wake: make(chan struct{}, 1)}
+	m.mu.Lock()
+	m.gets[sid] = d
+	m.mu.Unlock()
+	defer func() {
+		m.mu.Lock()
+		delete(m.gets, sid)
+		m.mu.Unlock()
+	}()
 	cmd, err := m.command(ctx, true, account, `[ -f "$1" ] || { echo "파일이 아닙니다" >&2; exit 2; }; exec cat -- "$1"`, path)
 	if err != nil {
 		m.fail(sid, err)
@@ -406,7 +489,19 @@ func (m *Manager) Get(sid, account, path string) {
 				return
 			}
 			h.Write(buf[:n])
-			m.emit(map[string]any{"type": "file_data", "sid": sid, "data": base64.StdEncoding.EncodeToString(buf[:n])})
+			m.emit(proto.File{Type: proto.FileData, SID: sid, Data: base64.StdEncoding.EncodeToString(buf[:n])})
+			if window > 0 {
+				if err := d.waitWindow(ctx, total, window); err != nil {
+					_ = cmd.Process.Kill()
+					_ = cmd.Wait()
+					if errors.Is(err, errCancelled) {
+						m.log.Info("파일 내려받기 취소", "sid", sid)
+						return // Hub가 이미 끝냈다
+					}
+					m.fail(sid, err)
+					return
+				}
+			}
 		}
 		if rerr != nil {
 			break
@@ -423,5 +518,5 @@ func (m *Manager) Get(sid, account, path string) {
 		m.fail(sid, errors.New(msg))
 		return
 	}
-	m.emit(map[string]any{"type": "file_done", "sid": sid, "size": total, "sha256": hex.EncodeToString(h.Sum(nil))})
+	m.emit(proto.File{Type: proto.FileDone, SID: sid, Size: total, SHA256: hex.EncodeToString(h.Sum(nil))})
 }

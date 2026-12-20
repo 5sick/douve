@@ -9,6 +9,7 @@ import (
 
 	"github.com/5sick/douve/internal/hub/cluster"
 	"github.com/5sick/douve/internal/hub/store"
+	"github.com/5sick/douve/internal/proto"
 )
 
 // 연결 진단 API: 서버마다 인터넷에서 보이는 주소·NAT·공유기(Agent 보고), 외부 접속 검증(다른 공인 서버가
@@ -145,7 +146,7 @@ func (s *Server) verifyReach(nodeID int64, done chan map[string]any) {
 	s.reach.mu.Lock()
 	s.reach.probes[rid] = &probeWait{nodeID, result, done}
 	s.reach.mu.Unlock()
-	if !s.sendAgent(tester.ID, map[string]any{"type": "reach_probe", "rid": rid, "host": host, "ports": []int{22, 80, 443}}) {
+	if !s.sendAgent(tester.ID, proto.Probe{Type: proto.ReachProbe, RID: rid, Host: host, Ports: []int{22, 80, 443}}) {
 		s.finishProbe(rid, nil)
 		return
 	}
@@ -248,8 +249,8 @@ func (s *Server) tickReach(int64) {
 }
 
 func (s *Server) reachRoutes() {
-	s.onAgent("reach", s.ingestReach)
-	s.onAgent("reach_probe_result", func(_ int64, msg obj, _ []byte) any {
+	s.onAgent(proto.Reach, s.ingestReach) // 내용은 Agent 쪽 형식이라 느슨하게 읽는다 (tunnels는 있고 없음이 뜻을 가른다)
+	s.onAgent(proto.ReachProbeResult, func(_ int64, msg obj, _ []byte) any {
 		s.finishProbe(msg.str("rid"), msg)
 		return nil
 	})
@@ -313,7 +314,7 @@ func (s *Server) reachRoutes() {
 			writeError(w, 404, "노드를 찾을 수 없습니다")
 			return
 		}
-		s.sendAgent(id, map[string]string{"type": "reach_run"})
+		s.sendAgent(id, proto.Probe{Type: proto.ReachRun})
 		done := make(chan map[string]any, 1)
 		go s.verifyReach(id, done)
 		select {

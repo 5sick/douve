@@ -1,6 +1,144 @@
 # Changelog
 
-## Unreleased
+## v0.5.0
+
+Not yet tried on real servers: the entry as its own unit (`douve-edge`) on Ubuntu 26.04 and Rocky 9 with
+SELinux, `douve ssh` on an SELinux server, the agent rollback test with `scripts/test-agent-rollback.sh hub`,
+and `sudo douve-hub update` under real systemd (it needs a release to update to). This version ran on the
+author's servers for five days before release, less than the usual seven (from 2026-12-15, probably without
+the last two changes: the shared message definitions and the menu icons), and the browser tests were not run
+for it.
+**Agent update** for: the separate entry,
+app logs and restart, `douve ssh` on SELinux, and the terminal and download flow control below. The other
+changes are Hub only.
+
+- **The entry (reverse proxy) now runs outside the agent**, as its own unit `douve-edge.service`, so
+  updating or restarting the agent no longer drops open WebSockets on public sites.
+  - It is the agent binary copied to `/usr/local/bin/douve-edge`, running as a systemd temporary
+    account (`DynamicUser`) whose only privilege is binding ports 80/443. The agent hands it the routes,
+    settings and certbot certificates over `/run/douve-edge/control.sock` (root or the entry itself only).
+  - On the first start the agent hands over the routes, the devnet key (devices keep working without
+    re-registering) and ACME certificates. The agent's own copies are kept so an older agent still works.
+  - The entry is updated only when its own code changed: right away if no WebSockets are open, otherwise
+    at 04:00 server time. A new entry that does not take its ports within 30 s is rolled back.
+  - If the entry unit cannot be installed or started, the agent runs the entry itself as before and the
+    Hub shows an "entry" alert. Entry resource leaks are alerted on separately from the agent's.
+  - `"process": "agent"` in `edge.json` keeps the old in-agent entry (the agent then stops `douve-edge`).
+  - **Upgrade note:** to go back to an older agent, run `sudo systemctl disable --now douve-edge` first.
+    `uninstall` removes the entry unit too. To shut a server's public sites down, stop `douve-edge` as
+    well as `douve-agent`.
+- **App page: recent logs and restart buttons** (admins, and operators granted that server). Both are signed actions: the browser asks
+  for a passkey touch and the server checks the signature before running anything, so the Hub alone
+  can do neither. The signature names the action and the app (`app-logs:` / `app-restart:` + app, or
+  `account/app` for account apps), so a restart signature cannot read logs or touch another app.
+  - Restart runs `compose restart` (containers are not recreated; settings and vault values stay as of
+    the last deploy) or `systemctl restart <unit>` for Quadlet apps. Account apps run as that account.
+  - Logs show the last 200 lines once (per service for compose, from the journal for Quadlet; at most
+    the last 64 KB). No live follow; approve again to see newer lines. The Hub hands the result out once
+    and then drops it. The approved log text does pass through the Hub in plain text, the same as a file
+    download (docs/hub-compromise.md).
+  - For account Quadlet apps the agent reads the journal as root, filtered to that account's uid and
+    unit. Live following and other commands are still in the copyable terminal commands.
+- `douve ssh` on servers with SELinux enforcing (Rocky, RHEL): the per-connection sshd now listens on
+  `127.0.0.1` (a free port in 6010–6019, which SELinux lets sshd use) and the agent connects to it. An
+  nftables table, added before sshd starts and removed when it stops, lets only the agent's own cgroup
+  connect to that port; other accounts, host-network containers and other root processes are refused.
+  If the table can't be added (no `nft`, no cgroup v2), the agent refuses the connection with the reason.
+  The server's root can still remove the rule. Not yet tried on a real Rocky server.
+- **Services: who can get in, and why a service doesn't work.** The top of the Services page now counts services
+  open to anyone, behind Douve sign-in, and on your devices only. Each service has a "Check" button that walks
+  the path and says, step by step, what works and what to do when it doesn't: entry server connected → domain
+  (DNS) points at the entry's public IP → ports 80/443 reachable from outside (the last connection check) →
+  HTTPS certificate valid for that domain (and days left) → app answers (the service check) → who can get in.
+  Internal-only services check that the internal path is on. The Hub resolves the domain itself and opens HTTPS
+  only to the entry server's own public IP, never to wherever the domain points. Runs only when you press it,
+  at most once every 5 seconds per service; the last result shows on the service row. No agent change.
+- **Access log: one timeline.** The Access log page now lists, newest first, what came in through Douve (web
+  terminal, `douve ssh`, remote desktop, file uploads/downloads, app actions, secrets), what happened on the server
+  directly (SSH, sudo, accounts, key files, new ports) and Douve sign-ins. Filter by server, person, kind, period
+  (today, 7 or 30 days) and text; web terminal rows have "Play recording". 200 rows at a time with "Show more".
+  Admins only (`GET /api/access`). No agent change.
+- **Security alerts: fewer, and what to do first.** SSH login failures are now one issue per server instead of one
+  per attacking IP, so random attempts from the internet alert once (then at most every 6 hours while open);
+  "Not a problem" silences them for that server. Every issue now shows a one-line "To do" under its summary, on
+  the security page and as the second line of a single alert (e.g. a new public port: check it with `ss -ltnp`,
+  or bind it to 127.0.0.1 and publish it as a Douve service). Older per-IP SSH failure issues stay as they were;
+  acknowledge them once.
+- **Vault: harder to put a value on the wrong server.** "Add value" from the top of the app page no longer
+  pre-selects the first server when there are several; opened from an app card or a server row, the server is
+  fixed. Under the name, a line shows what that name means on the chosen server (an app waiting for it, an
+  existing value that would be replaced, or "no app here uses it" with a button to switch to the server that does).
+- **Terminal: Commands.** A "Commands" button lists each app's log/restart/status commands on that server, common
+  server commands (disk, memory, failed services, recent errors, listening ports) and your own commands (saved in
+  this browser, for all servers or one). Choosing one only types it into the terminal as one line; you press Enter.
+- **A slow browser no longer freezes the server's terminals.** When a terminal sent a lot of output to a browser
+  that read it slowly (phone, slow link), the Hub waited on that browser before reading anything else from the
+  server, so every other terminal and transfer on that server stopped for up to 10–15 seconds, until the Hub gave
+  up on the slow browser. The Hub now writes to each terminal's browser on its own, and when more than 256 KB is
+  waiting it tells the agent to stop reading that shell's output until the browser catches up (like `ssh`: the
+  program that prints waits; Ctrl+C still works). Measured with a 100 KB/s browser running `yes`: another
+  terminal's echo on the same server max 7–15 s → 3 ms, and Hub and agent CPU about 4 s → 0.05 s. Full-speed
+  output unchanged. **Agent update**: with an older agent the other terminals no longer wait either (echo under
+  0.1 s), but the shell keeps printing at full speed and the Hub drops the slow browser once 16 MB is waiting
+  (it reconnects and gets the last 256 KB); an older Hub with a new agent works as before.
+- **Downloads no longer freeze the server's terminal.** While a browser downloaded a file slowly (phone, slow
+  link), the Hub waited on that browser before reading anything else from the server, so a terminal open on the
+  same server echoed keys 5–7 seconds late (measured at 1 MB/s). The Hub now writes each transfer to the browser
+  on its own, and the agent sends at most 4 MB ahead of what the Hub has passed on (the Hub tells it every 1 MB).
+  Measured: terminal echo during a slow download 5.8 s → 1 ms; full-speed download unchanged (about 85–90 MB/s on
+  one machine). **Agent update**: older agents still work (the Hub holds their download in memory, up to about
+  130 MB per transfer); an older Hub with a new agent works as before.
+  - **Slow link between Hub and server:** a file transfer also filled that link, so terminal keys waited behind
+    it (measured at 2 MB/s: echo 1.3 s during an upload, 1.9 s during a download). The download window is now
+    512 KB (the Hub reports every 128 KB), and for uploads the Hub keeps at most 512 KB on its way to the agent
+    (the agent reports every 128 KB when the Hub asks). Echo during either transfer at 2 MB/s is now about 0.3 s;
+    full-speed transfers on one machine unchanged (download about 90 MB/s, upload about 53 MB/s). The download
+    part is Hub only. The upload part needs the **agent update**; with an older agent, or an older Hub, uploads
+    work as before.
+- **Web terminal: much less Hub CPU when output floods.** The Hub copied the last 256 KB of output on every
+  output piece (kept for reconnecting), so `cat` of a big file or a fast log made the Hub use up to two CPU cores.
+  Measured on one machine: output 9 → 35 MB/s (base64 text) and 3.4 → 18 MB/s (short lines), Hub CPU time 8–15 s →
+  about 1 s, and Ctrl+C during a flood shows the prompt in 60 ms instead of 470 ms. Reconnecting still replays the
+  last 256 KB. No agent change. `tests/e2e/bench_term_files.sh` measures terminal and file transfer speed.
+- Web menu: **People** and **Account** no longer share the same icon. People shows two people (`users`),
+  Account shows a person in a circle (`circle-user`). Hub only.
+- Fixed: terminal recordings whose session id contained a `-` were split wrongly in the recordings list (wrong
+  session id, and server/account shown wrong when the recording had no info file). The list and the recording's
+  events now take the session id, server and account from the recording's info file, then from the current name
+  format (16-character id); older names still read as before.
+- Tests: the entry's auto-mode fallback test no longer depends on the network (it failed wherever the test
+  address was refused at once instead of timing out). Behaviour is unchanged: a refused connection still means
+  "the app is down" and does not switch to the tunnel. Entry revision 2 (the entry restarts once on that update).
+- **Entry `auto` mode: a firewall that refuses the entry no longer breaks the service.** When the direct
+  connection to an app server was refused, the entry treated it as "the app is down" and returned 502, even if
+  only the server's firewall rejected the entry (tcp-reset) and the tunnel would have worked. Now a refused
+  direct connection is tried once through the tunnel: if that works, the entry uses the tunnel for that address
+  for a minute; if the tunnel is refused too, the app really is down and the 502 (and the wait for an app
+  restart) is as before. **Agent update**; entry revision 3 (the entry restarts once on that update).
+- **`sudo douve-hub update`: update the Hub from a release.** It downloads the latest release (or uses
+  `--from <folder>` on a server without internet), checks the signature with the official release key (plus
+  `release_keys` in the config and a key given at install), refuses an older version, makes sure the new Hub
+  runs on this server, backs up the database to `/var/lib/douve/backups/pre-update-<version>-<time>.backup`, keeps
+  the current Hub and agent files as `douve-hub.prev` and `agent.prev`, then replaces the Hub, the agent files
+  used to add servers and the systemd unit, and restarts. If the new Hub does not answer as the new version
+  within a minute, it goes back to the previous Hub, agent files and unit (and to the database backup, since
+  the new Hub may have migrated it) and starts it again. `--check` only says whether a newer version exists.
+  There is no automatic update and no web button (the Hub runs as a temporary account and can't replace its
+  own binary). A Hub installed from the `.deb` is updated with a newer `.deb` instead.
+  Running the install command (`curl … | sudo sh`) on a server that already has a Hub now runs this update
+  instead of stopping with "already installed" (the old message pointed to a settings screen that doesn't
+  exist). The agents then update from the new Hub as before. Hub and installer only, no agent update needed.
+- Built with Go 1.26.12 (was 1.26.11), the latest patch release of Go 1.26. Entry revision 3 covers this too.
+- Internal: the Hub and the agent now share the message definitions for apps, backups and restores, remote
+  desktop, `douve ssh`, the security checklist, tunnels, router ports, connection checks and the terminal trust
+  list (`internal/proto`), as they already did for terminals and file transfers. The messages on the wire are
+  unchanged, so a newer Hub with an older agent, and an older Hub with a newer agent, keep working (tested both
+  ways). No agent update needed for this.
+- `scripts/test-agent-rollback.sh hub` tests, on a real server's systemd, the rollback of a new agent that
+  starts but never settles on the Hub: the agent rolls back after 3 minutes, marks that build bad, and
+  systemd starts the previous one. The script passes a test-only variable through a temporary drop-in in
+  `/run`; it only affects the unconfirmed build whose SHA-256 it names, and the agent stays connected
+  meanwhile, so it tests the rollback path, not the detection of a lost connection.
 
 ## v0.4.0
 

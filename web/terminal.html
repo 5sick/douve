@@ -18,6 +18,7 @@
 <script src="/static/xterm.js" defer></script>
 <script src="/static/addon-fit.js" defer></script>
 <script src="/static/view.js" defer></script>
+<script src="/static/commands.js" defer></script>
 <script src="/static/terminal.js" defer></script>
 </head>
 <body data-page="terminal" class="term-page">
@@ -29,6 +30,7 @@
   <span class="spacer"></span>
   <button id="term-find" class="small" hidden title="출력에서 찾기 (Ctrl+Shift+F)">찾기</button>
   <button id="term-view" class="small" hidden>보기</button>
+  <button id="term-cmds" class="small" hidden title="자주 쓰는 명령을 넣기 (실행은 Enter로)">명령</button>
   <button id="term-files" class="small" hidden>파일</button>
   <button id="term-tabs" class="small" hidden title="여러 터미널을 탭으로 (이 세션은 그대로 이어서)">탭으로</button>
   <button id="term-connect" class="small primary" hidden>연결</button>
@@ -80,6 +82,22 @@
       <button type="button" class="small" id="paste-one">한 줄로 붙여넣기</button>
       <button type="button" class="primary small" id="paste-go">그대로 붙여넣기</button>
     </div>
+  </div>
+</dialog>
+<dialog id="cmds-dialog">
+  <div class="stack">
+    <h2>명령</h2>
+    <p class="meta">고르면 터미널에 넣기만 합니다. 확인한 뒤 Enter를 눌러 실행하세요.</p>
+    <div id="cmds-list" class="stack"></div>
+    <form class="stack" id="cmds-form">
+      <strong>내 명령 추가</strong>
+      <label class="field">이름 (선택) <input id="cmds-label" maxlength="60" autocomplete="off" placeholder="예: nginx 설정 시험"></label>
+      <label class="field">명령 <input id="cmds-cmd" maxlength="500" autocomplete="off" spellcheck="false" placeholder="예: sudo nginx -t" required></label>
+      <label class="check"><input type="checkbox" id="cmds-here"> 이 서버에서만 보이기</label>
+      <div class="row end"><button class="small" id="cmds-add">추가</button></div>
+      <p class="meta">내 명령은 이 브라우저에만 저장됩니다.</p>
+    </form>
+    <div class="row end"><button type="button" class="small" id="cmds-close">닫기</button></div>
   </div>
 </dialog>
 <dialog id="files-dialog">

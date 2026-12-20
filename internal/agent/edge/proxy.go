@@ -123,6 +123,8 @@ type Handler struct {
 
 	restartWait, restartGrace time.Duration // 앱 재시작 기다리기 (시험에서 줄인다)
 	maxUpgraded               int64
+	// 직통 연결 (nil이면 보통 다이얼러). 시험에서 "닿지 않음(시간 초과)"을 네트워크와 상관없이 만들려고 바꾼다.
+	directDial func(ctx context.Context, network, addr string) (net.Conn, error)
 
 	upgraded atomic.Int64 // 지금 열려 있는 웹소켓 등 전환된 연결
 	fullWarn atomic.Int64 // 마지막 "연결이 너무 많음" 기록 (유닉스 초)
@@ -234,10 +236,16 @@ func (h *Handler) markUp(addr string) {
 //   - direct: 직접 (WireGuard·Tailscale·같은 사설망)
 //   - tunnel: 그 노드 Agent가 연 터널
 //   - auto(기본): 직접 2초 시도 → 안 되면 터널. 직통 실패는 1분 기억해 그동안은 바로 터널로.
-//     연결 거절은 직통 실패로 치지 않는다: 그 서버까지는 닿았고 앱이 꺼져 있을 뿐이다.
+//     연결 거절이면 터널로 한 번 가 본다: 앱이 꺼진 것이면 터널도 거절당하므로 거절을 그대로 돌려주고(앱 재시작
+//     기다리기는 dial이 한다), 터널로는 되면 대상 서버 방화벽이 입구의 직접 연결만 거절(tcp-reset)한 것이므로
+//     직통 실패로 1분 기억한다.
 //     터널이 없으면 기억과 상관없이 직접 다시 시도한다 (갈 길이 직접뿐이므로).
 func (h *Handler) dialPath(nodeID int64, mode string) func(ctx context.Context, network, addr string) (net.Conn, error) {
 	d := &net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}
+	direct := d.DialContext
+	if h.directDial != nil {
+		direct = h.directDial
+	}
 	return func(ctx context.Context, network, addr string) (net.Conn, error) {
 		t := h.table.Load()
 		if nodeID == 0 || t == nil || nodeID == t.SelfNode {
@@ -248,7 +256,7 @@ func (h *Handler) dialPath(nodeID int64, mode string) func(ctx context.Context, 
 			return h.tunnels.Dial(ctx, nodeID, addr)
 		}
 		if mode == "direct" {
-			return d.DialContext(ctx, network, addr)
+			return direct(ctx, network, addr)
 		}
 		h.directMu.Lock()
 		cached, ok := h.direct[addr]
@@ -256,11 +264,21 @@ func (h *Handler) dialPath(nodeID int64, mode string) func(ctx context.Context, 
 		tunnelUp := h.tunnels.Connected(nodeID)
 		if !ok || cached.ok || time.Now().After(cached.expires) || !tunnelUp {
 			qctx, cancel := context.WithTimeout(ctx, 2*time.Second)
-			c, err := d.DialContext(qctx, network, addr)
+			c, err := direct(qctx, network, addr)
 			cancel()
-			if err == nil || isRefused(err) {
+			if err == nil {
 				h.setDirect(addr, true, 5*time.Minute)
-				return c, err
+				return c, nil
+			}
+			if isRefused(err) {
+				if tunnelUp {
+					if tc, terr := h.tunnels.Dial(ctx, nodeID, addr); terr == nil {
+						h.setDirect(addr, false, time.Minute)
+						return tc, nil
+					}
+				}
+				h.setDirect(addr, true, 5*time.Minute)
+				return nil, err
 			}
 			h.setDirect(addr, false, time.Minute)
 			if !tunnelUp {

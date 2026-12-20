@@ -2,6 +2,7 @@ package term
 
 import (
 	"encoding/base64"
+	"encoding/json"
 	"io"
 	"log/slog"
 	"os"
@@ -21,7 +22,11 @@ type recorder struct {
 func (r *recorder) send(v any) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.msgs = append(r.msgs, v.(map[string]any))
+	// Hub가 받는 것과 같게: JSON으로 바꿨다가 읽는다 (숫자는 float64)
+	b, _ := json.Marshal(v)
+	var m map[string]any
+	_ = json.Unmarshal(b, &m)
+	r.msgs = append(r.msgs, m)
 	return nil
 }
 
@@ -78,7 +83,7 @@ func TestShellRoundTripAsSelf(t *testing.T) {
 	if !strings.Contains(output(ms), "40 120") {
 		t.Errorf("크기 조절 안 됨: %q", output(ms))
 	}
-	if code := ms[len(ms)-1]["code"]; code != 3 {
+	if code := ms[len(ms)-1]["code"]; code != float64(3) {
 		t.Errorf("종료 코드 %v", code)
 	}
 	if m.Count() != 0 {
@@ -203,7 +208,7 @@ func TestRootSystemdRun(t *testing.T) {
 			t.Errorf("%q 없음: %q", want, out)
 		}
 	}
-	if code := ms[len(ms)-1]["code"]; code != 4 {
+	if code := ms[len(ms)-1]["code"]; code != float64(4) {
 		t.Errorf("종료 코드 %v (출력 %q)", code, out)
 	}
 }
@@ -304,4 +309,40 @@ func TestInputDoesNotBlockWhenProgramDoesNotRead(t *testing.T) {
 	if m.Count() != 0 {
 		t.Error("세션이 남음")
 	}
+}
+
+// Pause 동안은 출력을 보내지 않고, Resume(또는 pauseMax)이면 다시 보낸다. 입력·Close는 멈춘 동안에도 된다.
+func TestPauseResume(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root에서는 systemd-run 경로라 단위 테스트에서 제외")
+	}
+	m, r := newMgr()
+	me, _ := user.Current()
+	m.Open("sess-0003", me.Username, false, 100, 30)
+	r.wait(t, func(ms []map[string]any) bool { return len(ms) > 0 && ms[0]["type"] == "term_opened" })
+	m.Input("sess-0003", base64.StdEncoding.EncodeToString([]byte("while :; do echo tick; sleep 0.02; done\n")))
+	ticks := func() int { r.mu.Lock(); defer r.mu.Unlock(); return strings.Count(output(r.msgs), "tick\r\n") }
+	r.wait(t, func([]map[string]any) bool { return ticks() > 3 })
+	m.Pause("sess-0003")
+	time.Sleep(100 * time.Millisecond) // 이미 읽은 것은 나간다
+	before := ticks()
+	time.Sleep(400 * time.Millisecond)
+	if n := ticks(); n > before+1 {
+		t.Fatalf("멈춘 동안 출력이 나감 %d → %d", before, n)
+	}
+	m.Resume("sess-0003")
+	r.wait(t, func([]map[string]any) bool { return ticks() > before+5 })
+
+	old := pauseMax
+	pauseMax = 300 * time.Millisecond
+	defer func() { pauseMax = old }()
+	m.Pause("sess-0003")
+	time.Sleep(100 * time.Millisecond)
+	before = ticks()
+	r.wait(t, func([]map[string]any) bool { return ticks() > before+5 }) // Hub가 재개를 잊어도 다시 읽는다
+
+	m.Pause("sess-0003")
+	m.Input("sess-0003", base64.StdEncoding.EncodeToString([]byte{3})) // Ctrl+C는 멈춘 동안에도 들어간다
+	m.Close("sess-0003")
+	r.wait(t, func(ms []map[string]any) bool { return ms[len(ms)-1]["type"] == "term_exit" })
 }

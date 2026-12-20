@@ -69,12 +69,24 @@ echo "[security_flow]"
 jl sshd-session "Accepted publickey for monitor from 10.200.0.2 port 40000 ssh2: ED25519 SHA256:x"
 wait_tg 1 && grep -q "SSH 로그인: monitor" "$DIR/tg.log" && ok "새 SSH 로그인 → 텔레그램 알림" || bad "첫 알림 ($(cat "$DIR/tg.log" 2>/dev/null))"
 grep -q "$BASE/security" "$DIR/tg.log" && ok "알림에 확인 링크" || bad "링크"
+grep -q "할 일: " "$DIR/tg.log" && ok "알림에 할 일" || bad "할 일 ($(cat "$DIR/tg.log"))"
 jl sshd-session "Accepted publickey for monitor from 10.200.0.2 port 40001 ssh2: ED25519 SHA256:x"
 jl sshd-session "Accepted publickey for monitor from 10.200.0.2 port 40002 ssh2: ED25519 SHA256:x"
 sleep 1.5
 [ "$(wc -l < "$DIR/tg.log")" = 1 ] && ok "같은 이슈 반복은 다시 알리지 않음" || bad "반복 알림 ($(cat "$DIR/tg.log"))"
 issues | python3 -c 'import json,sys; i=[x for x in json.load(sys.stdin)["issues"] if x["kind"]=="ssh_login"][0]; assert i["count"]==3 and i["status"]=="open"' \
     && ok "이슈 묶음 (3회, 열림)" || bad "이슈 묶음"
+issues | python3 -c 'import json,sys; i=[x for x in json.load(sys.stdin)["issues"] if x["kind"]=="ssh_login"][0]; assert i["todo"]' \
+    && ok "이슈에 할 일" || bad "이슈 할 일"
+# SSH 로그인 실패: IP가 달라도 서버마다 이슈 하나, 알림 한 번
+: > "$DIR/tg.log"
+for ip in 203.0.113.7 198.51.100.9; do
+    for i in 1 2 3 4 5; do jl sshd-session "Failed password for root from $ip port 5000$i ssh2"; done
+    sleep 1.5
+done
+issues | python3 -c 'import json,sys; f=[x for x in json.load(sys.stdin)["issues"] if x["kind"]=="ssh_fail"]; assert len(f)==1 and f[0]["count"]==2, f' \
+    && ok "SSH 실패는 IP가 달라도 이슈 하나" || bad "SSH 실패 묶음 ($(issues))"
+[ "$(grep -c 'SSH 로그인 실패' "$DIR/tg.log")" = 1 ] && ok "SSH 실패 알림 한 번" || bad "SSH 실패 알림 ($(cat "$DIR/tg.log"))"
 FP=$(issues | python3 -c 'import json,sys; print([x for x in json.load(sys.stdin)["issues"] if x["kind"]=="ssh_login"][0]["fingerprint"])')
 out=$(curl -s -X POST -H "Cookie: $S" -H 'Content-Type: application/json' -d "{\"fingerprints\":[\"$FP\"],\"mode\":\"ignore\"}" "$BASE/api/security/resolve")
 case "$out" in *error*) ok "Origin 없는 처리 요청 거부(CSRF)" ;; *) bad "CSRF ($out)";; esac
@@ -101,6 +113,13 @@ case "$ev" in *security_ignored*security_reopened*) ok "감사 로그" ;; *) bad
 got=$(curl -s -H "Cookie: $S" "$BASE/api/settings")
 echo "$got" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["agent_expose"] is True and d["features"]["security"]["ssh"] is True' \
     && ok "설정 조회에 기능·노드 공개 상태" || bad "설정 조회 ($got)"
+got=$(curl -s -H "Cookie: $S" "$BASE/api/access?kind=server")
+echo "$got" | python3 -c 'import json,sys; d=json.load(sys.stdin); it=d["items"]; assert it and all(x["kind"]=="server" and x["node"] for x in it), d' \
+    && ok "출입 기록에 서버 사건 (서버 이름과 함께)" || bad "출입 기록 ($got)"
+curl -s -o /dev/null "$BASE/auth/google/callback?state=bad"
+got=$(curl -s -H "Cookie: $S" "$BASE/api/access?kind=login&q=google")
+echo "$got" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert any(x["event"]=="login_failed" and not x.get("node") for x in d["items"]), d' \
+    && ok "출입 기록에 Douve 로그인 실패 (서버 없이)" || bad "출입 기록 로그인 ($got)"
 out=$(post /api/settings/save '{"features":{"monitoring":true,"service_checks":true,"terminal":false,"security":{"ssh":false,"sudo":true,"account":true,"files":true,"ports":true}}}')
 case "$out" in *'"ok"'*) ok "기능 설정 저장" ;; *) bad "기능 저장 ($out)";; esac
 for _ in $(seq 50); do grep -q "기능 설정 갱신" "$DIR/agent.log" && break; sleep 0.1; done

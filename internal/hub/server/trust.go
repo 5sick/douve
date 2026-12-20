@@ -11,6 +11,7 @@ import (
 	"sync"
 
 	"github.com/5sick/douve/internal/hub/store"
+	"github.com/5sick/douve/internal/proto"
 	"github.com/5sick/douve/internal/termauth"
 	"github.com/5sick/douve/internal/webauthn"
 )
@@ -164,7 +165,7 @@ func (s *Server) trustState() trustState {
 	return st
 }
 
-func (s *Server) trustMessage() map[string]any {
+func (s *Server) trustMessage() proto.TrustRecords {
 	recs, _ := store.TrustRecords(s.db, 50)
 	out := []termauth.Record{}
 	for _, r := range recs {
@@ -177,7 +178,7 @@ func (s *Server) trustMessage() map[string]any {
 		}
 		out = append(out, rec)
 	}
-	return map[string]any{"type": "term_trust", "records": out}
+	return proto.TrustRecords{Type: proto.TermTrust, Records: out}
 }
 
 // sendTrust: nodeID 0이면 모든 노드
@@ -288,9 +289,9 @@ func (s *Server) verifySigned(w http.ResponseWriter, r *req, cred obj, challenge
 }
 
 func (s *Server) trustRoutes() {
-	s.onAgent("trust_status", func(nodeID int64, msg obj, _ []byte) any {
+	onAgentMsg(s, proto.TrustStatus, func(nodeID int64, msg *proto.TrustState) any {
 		s.trust.mu.Lock()
-		s.trust.nodes[nodeID] = nodeTrust{int64(msg.intOr("version", 0)), store.Clip(msg.str("error"), 300), s.now()}
+		s.trust.nodes[nodeID] = nodeTrust{msg.Version, store.Clip(msg.Error, 300), s.now()}
 		s.trust.mu.Unlock()
 		return nil
 	})

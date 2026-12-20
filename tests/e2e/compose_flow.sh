@@ -84,6 +84,13 @@ if [ "\$last" = "-d" ]; then
   ls "$DIR/state/run" > "$DIR/up.files" 2>/dev/null
   echo "Container t1-db-1 Started"; exit 0
 fi
+# 다시 시작·최근 로그 (앱 페이지 버튼): 기록하고 정해진 출력
+for a in "\$@"; do
+  case "\$a" in
+    restart) echo "\$*" >> "$DIR/restart.calls"; echo "Container t1-db-1 Restarted"; exit 0;;
+    logs) echo "\$*" >> "$DIR/logs.calls"; echo "db-1   | 2026-12-13T00:00:00Z ready for connections"; echo "app-1  | 2026-12-13T00:00:01Z e2e-log-line"; exit 0;;
+  esac
+done
 exec "$REAL_DOCKER" "\$@"
 SH
 chmod +x "$DIR/bin/docker"
@@ -106,6 +113,7 @@ import hashlib, sqlite3, sys, time
 db = sqlite3.connect(sys.argv[1]); now = int(time.time())
 db.execute("INSERT INTO users (id, email, created_at, role) VALUES (1, 'test@example.com', ?, 'admin')", (now,))
 db.execute("INSERT INTO users (id, email, created_at, role, allowed) VALUES (2, 'op@example.com', ?, 'operator', 1)", (now,))
+db.execute("INSERT INTO user_grants (user_id, kind, target_id) VALUES (2, 'node', 1)")  # 이 서버의 운영자
 db.execute("INSERT INTO passkeys (user_id, credential_id, public_key_cose, name, created_at) VALUES (1, ?, ?, '시험 키', ?)",
            (bytes.fromhex(sys.argv[2]), bytes.fromhex(sys.argv[3]), now))
 for uid, tok in ((1, b"compose-admin-session-0123456789abcd"), (2, b"compose-oper-session-0123456789abcde")):
@@ -128,6 +136,7 @@ action() { # 요청 JSON → 결과 JSON (패스키 서명 → Hub → Agent)
     opts=$(post "$ADMIN" /api/compose/action/options "$1")
     cred=$(echo "$opts" | sign) || { echo "$opts"; return; }
     rid=$(post "$ADMIN" /api/compose/action "{\"pending\":\"$(echo "$opts" | jq_ 'd["pending"]')\",\"credential\":$cred}" | jq_ 'd.get("rid") or d')
+    echo "$rid" > "$DIR/last.rid"  # 결과를 다시 내주는지 볼 때
     for _ in $(seq 150); do st=$(get "/api/compose/action/status?rid=$rid"); case "$st" in *'"done":true'*) echo "$st"; return;; esac; sleep 0.1; done
     echo "시간 초과 $rid $st"
 }
@@ -204,8 +213,31 @@ box=$(echo "$st" | jq_ 'd["result"]["box"]')
 val=$(python3 "$HERE/vaultbox.py" open "$EPRIV" 'douve-reveal:v1\n1\nt1.openrouter_api_key' "$box" 2>/dev/null)
 [ "$val" = sk-or-v1-e2e0123456789abcdef0123 ] && ok "값 보기 → 브라우저 키로 풀림" || bad "값 보기 ($st)"
 grep -q 'sk-or-v1-e2e' "$DIR/hub.log" && bad "Hub 로그에 평문" || ok "Hub 로그에 평문 없음"
-st2=$(get "/api/compose/action/status?rid=$(echo "$st" | jq_ 'd.get("rid","")')")
+st2=$(get "/api/compose/action/status?rid=$(cat "$DIR/last.rid")")
 case "$st2" in *box*) bad "값 보기 결과를 다시 내줌" ;; *) ok "값 보기 결과는 한 번만" ;; esac
+
+# 앱 다시 시작·최근 로그 (앱 페이지 버튼): 관리자의 패스키 서명, 정해진 명령만
+# 그 서버 운영자도 요청할 수 있다 (12-13): 권한 검사는 통과하고, 패스키가 없어 서명 단계에서 멈춤
+out=$(post "$OPER" /api/compose/action/options '{"node_id":1,"op":"restart","project":"t1"}')
+case "$out" in *passkey_required*) ok "서버 운영자도 다시 시작 요청 (패스키 서명 필요)" ;; *) bad "운영자 다시 시작 ($out)";; esac
+oc=$(curl -s -H "Cookie: $OPER" "$BASE/api/compose" | jq_ '(d["manage"], len(d["nodes"]), sum(len(a["findings"]) for n in d["nodes"] for a in n["apps"]), sum(len(n["secrets"]) for n in d["nodes"]))')
+[ "$oc" = "(False, 1, 0, 0)" ] && ok "운영자 앱 목록: 비밀값·보관함 없이" || bad "운영자 앱 목록 ($oc)"
+opts=$(post "$ADMIN" /api/compose/action/options '{"node_id":1,"op":"logs","project":"t1"}')
+other=$(post "$ADMIN" /api/compose/action/options '{"node_id":1,"op":"restart","project":"t1"}')
+cred=$(echo "$other" | sign)
+out=$(post "$ADMIN" /api/compose/action "{\"pending\":\"$(echo "$opts" | jq_ 'd["pending"]')\",\"credential\":$cred}")
+case "$out" in *'"rid"'*) bad "다시 시작 서명으로 로그 읽기 ($out)" ;; *) ok "다시 시작용 서명으로 로그는 못 읽음" ;; esac
+[ ! -s "$DIR/logs.calls" ] && ok "거부된 요청으로 로그 명령 안 부름" || bad "로그 명령을 부름"
+st=$(action '{"node_id":1,"op":"restart","project":"t1"}')
+case "$st" in *'"ok":true'*) ok "다시 시작 (패스키 승인)" ;; *) bad "다시 시작 ($st)";; esac
+grep -q 'compose.* restart$' "$DIR/restart.calls" && ok "compose restart 실행" || bad "다시 시작 명령 ($(cat "$DIR/restart.calls" 2>/dev/null))"
+grep -q "앱 작업.*op=app_restart.*by=test@example.com" "$DIR/agent.log" && ok "Agent 기록에 다시 시작한 사람" || bad "Agent 기록 (다시 시작)"
+st=$(action '{"node_id":1,"op":"logs","project":"t1"}')
+case "$st" in *'"ok":true'*'e2e-log-line'*|*'e2e-log-line'*'"ok":true'*) ok "최근 로그 (패스키 승인)" ;; *) bad "로그 ($st)";; esac
+grep -q 'compose.* logs --no-color --timestamps --tail 200$' "$DIR/logs.calls" && ok "compose logs --tail 200" || bad "로그 명령 ($(cat "$DIR/logs.calls" 2>/dev/null))"
+st2=$(get "/api/compose/action/status?rid=$(cat "$DIR/last.rid")")
+case "$st2" in *e2e-log-line*) bad "로그 결과를 다시 내줌" ;; *) ok "로그 결과는 한 번만" ;; esac
+grep -q 'e2e-log-line' "$DIR/hub.log" && bad "Hub 로그에 앱 로그 내용" || ok "Hub 로그에 앱 로그 내용 없음"
 
 # 직접 넣기: 브라우저(여기서는 vaultbox.py)가 암호화 → 배포에 들어감
 box=$(python3 "$HERE/vaultbox.py" seal "$PUB" 'douve-secret:v1\n1\nt1.interp_token' 'new-token-from-ui')
@@ -229,6 +261,7 @@ out=$(post "$ADMIN" /api/vault/delete "{\"id\":$id}")
 st=$(action '{"node_id":1,"op":"deploy","project":"t1"}')
 case "$st" in *'보관함에 없는 값: t1.interp_token'*) ok "지운 값을 쓰는 앱은 배포 거부 (이름 알려 줌)" ;; *) bad "없는 값 ($st)";; esac
 [ "$(get /api/compose | jq_ 'd["nodes"][0]["missing"]')" = "['t1.interp_token']" ] && ok "화면에 '보관함에 없음' 표시용 목록" || bad "missing"
+[ "$(get /api/compose | jq_ 'd["nodes"][0]["missing_by"]')" = "{'t1.interp_token': ['t1']}" ] && ok "값 넣는 창: 그 이름을 기다리는 앱" || bad "missing_by"
 
 # Douve 없이 docker compose up을 한 상태: 컨테이너에 값 대신 douve:이름 → 화면·알림
 printf 'MYSQL_ROOT_PASSWORD=douve:t1.mysql_root_password\nPATH=/usr/bin\nREAL=plain-should-not-leave\n' > "$DIR/container.env"
@@ -270,11 +303,12 @@ case "$out$out2" in *'"ok":true'*'"ok":true'*) ok "계속 끄기·다시 켜기"
 ev=$(sqlite3 "$DIR/hub.db" "SELECT group_concat(event, ',') FROM (SELECT DISTINCT event FROM audit_log WHERE event LIKE 'app%' OR event LIKE 'vault%' OR event LIKE 'secret%' ORDER BY event)")
 ev2=$(sqlite3 "$DIR/hub.db" "SELECT group_concat(DISTINCT event) FROM audit_log WHERE event LIKE 'alert_%'")
 case "$ev2" in *alert_muted*alert_unmuted*|*alert_unmuted*alert_muted*) ok "알림 끄기 감사 로그" ;; *) bad "알림 감사 ($ev2)";; esac
-case "$ev" in *app_action_requested*app_deploy*app_deploy_cli*app_deploy_failed*app_import*secret_reveal*vault_delete*vault_put*) ok "감사 로그 ($ev)" ;; *) bad "감사 로그 ($ev)";; esac
+case "$ev" in *app_action_requested*app_deploy*app_deploy_cli*app_deploy_failed*app_import*app_logs*app_restart*secret_reveal*vault_delete*vault_put*) ok "감사 로그 ($ev)" ;; *) bad "감사 로그 ($ev)";; esac
 
 # 화면 (Chromium): 앱·보관함 표시, 브라우저 암호화가 Agent·다른 구현과 같은 형식
 if [ -d "$HERE/browser/node_modules/playwright" ]; then
     out=$(cd "$HERE/browser" && BASE=$BASE SESSION=$ADMIN PUB=$PUB VAULT_KEY="$DIR/state/vault.key" VAULTBOX="$HERE/vaultbox.py" \
+          KEY="$DIR/key.json" CALLS="$DIR" \
           SHOT=${SHOT:-} node compose_flow.mjs 2>&1)
     rc=$?
     echo "$out"

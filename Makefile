@@ -76,6 +76,7 @@ e2e: hub agent cli
 	tests/e2e/edge_flow.sh build/douve-hub dist
 	tests/e2e/multi_edge_flow.sh build/douve-hub dist
 	tests/e2e/devnet_flow.sh build/douve-hub dist
+	tests/e2e/edge_split_flow.sh build/douve-hub dist
 	tests/e2e/tailscale_flow.sh build/douve-hub
 	tests/e2e/terminal_flow.sh build/douve-hub dist
 	tests/e2e/desktop_flow.sh build/douve-hub dist
@@ -85,6 +86,7 @@ e2e: hub agent cli
 	tests/e2e/checkup_flow.sh build/douve-hub dist
 	tests/e2e/reach_flow.sh build/douve-hub dist
 	tests/e2e/recovery_flow.sh build/douve-hub
+	tests/e2e/update_flow.sh build/douve-hub dist
 	tests/e2e/rbac_flow.sh build/douve-hub
 	tests/e2e/compose_flow.sh build/douve-hub dist
 	tests/e2e/backup_flow.sh build/douve-hub dist

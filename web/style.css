@@ -336,6 +336,8 @@ main > .app-section-head { margin-top: 28px; }
 .help ul.legend li { margin: 4px 0; }
 .help pre { margin: 0; padding: 10px 12px; background: var(--surface-2); border-radius: var(--radius-sm); font-size: 13px; overflow-x: auto; }
 #help-dialog { width: min(640px, calc(100vw - 32px)); }
+#logs-dialog { width: min(960px, calc(100vw - 32px)); }
+pre.log-view { max-height: 60vh; overflow: auto; white-space: pre; word-break: normal; font-size: 12px; }
 /* ---------- 보기 설정 (계정 화면·터미널) ---------- */
 .stack.tight { gap: 6px; }
 .view-settings .field > span:first-child { font-weight: 600; font-size: 13px; }
@@ -416,3 +418,14 @@ body.embedded .term-bar { padding: 6px 10px; gap: 8px; }
 .row.tags.start { justify-content: flex-start; }
 #list-view > .app-section-head { margin-top: 28px; }
 .cmd code { white-space: pre-wrap; word-break: break-all; font-size: 13px; }
+
+/* 서비스 점검 (서비스 화면) */
+details.diag { margin-top: 6px; font-size: 13px; }
+details.diag summary { cursor: pointer; color: var(--muted); }
+.diag-steps { list-style: none; margin: 8px 0 0; padding: 0; display: grid; gap: 6px; }
+.diag-steps li { display: flex; gap: 8px; align-items: flex-start; }
+.diag-mark { display: inline-block; width: 1.2em; text-align: center; font-weight: 700; flex: none; color: var(--muted); }
+.diag-mark.ok { color: var(--ok); }
+.diag-mark.warn { color: var(--warn); }
+.diag-mark.fail { color: var(--danger); }
+.todo { font-size: 14px; margin: 4px 0; }

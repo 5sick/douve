@@ -61,7 +61,7 @@ func TestMemberEntersOnlyOwnAccount(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.trustState() // 첫 판 준비
-	if _, err := verifier.Apply(s.trustMessage()["records"].([]termauth.Record)); err != nil {
+	if _, err := verifier.Apply(s.trustMessage().Records); err != nil {
 		t.Fatal(err)
 	}
 

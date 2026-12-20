@@ -150,8 +150,8 @@ func TestTrustStateAndMessage(t *testing.T) {
 	}
 	store.InsertTrust(s.db, store.TrustRecord{Version: 3, Snapshot: s.buildTrustSnapshot(3), Sig: `{"id":"x","client_data":"c","auth_data":"a","sig":"s"}`, CreatedAt: 1})
 	m := s.trustMessage()
-	recs := m["records"].([]termauth.Record)
-	if m["type"] != "term_trust" || len(recs) != 3 || recs[0].Sig != nil || recs[2].Sig == nil || recs[2].Sig.ID != "x" {
+	recs := m.Records
+	if m.Type != "term_trust" || len(recs) != 3 || recs[0].Sig != nil || recs[2].Sig == nil || recs[2].Sig.ID != "x" {
 		t.Fatal(m)
 	}
 	if ok, _ := store.InsertTrust(s.db, store.TrustRecord{Version: 3, Snapshot: "{}"}); ok {

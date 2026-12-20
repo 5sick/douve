@@ -173,16 +173,28 @@ type Watcher struct {
 	mu          sync.Mutex
 	connectedAt time.Time
 	everUp      bool
+	ignoreHub   bool // 실기 시험: Hub 연결을 세지 않는다 (TestNoHubEnv)
 }
+
+// TestNoHubEnv는 "Hub에 못 붙는 판" 되돌리기를 실제 systemd에서 시험할 때 쓴다 (scripts/test-agent-rollback.sh hub).
+// 값이 확정 전인 새 판의 SHA-256과 같을 때만, 그 판은 Hub에 붙어도 붙지 않은 것으로 센다 — 그래서 Deadline 뒤 되돌리고
+// 나쁜 판으로 기록한다. 이전 판은 해시가 달라 영향이 없다. 유닛 환경은 root만 바꿀 수 있고, 할 수 있는 일은
+// 확정 전인 그 판 하나를 되돌리는 것뿐이다. 실제로 연결을 끊지는 않으므로 연결 감지 자체는 시험하지 않는다.
+const TestNoHubEnv = "DOUVE_TEST_ROLLBACK_SHA256"
 
 // NewWatcher를 만든다.
 func NewWatcher(p Pending, exe, stateDir string, o WatchOptions, log *slog.Logger) *Watcher {
-	return &Watcher{p: p, exe: exe, stateDir: stateDir, o: o, log: log}
+	w := &Watcher{p: p, exe: exe, stateDir: stateDir, o: o, log: log}
+	if v := os.Getenv(TestNoHubEnv); v != "" && v == p.SHA256 {
+		w.ignoreHub = true
+		log.Warn("되돌리기 시험: 이 판은 Hub 연결을 세지 않습니다", "env", TestNoHubEnv, "version", p.To)
+	}
+	return w
 }
 
 // SetConnected는 Hub 연결 상태를 알린다 (w가 nil이면 아무 일도 안 한다).
 func (w *Watcher) SetConnected(connected bool) {
-	if w == nil {
+	if w == nil || w.ignoreHub {
 		return
 	}
 	w.mu.Lock()

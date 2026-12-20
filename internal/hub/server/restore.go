@@ -8,6 +8,7 @@ import (
 	"github.com/5sick/douve/internal/actions"
 	"github.com/5sick/douve/internal/hub/cluster"
 	"github.com/5sick/douve/internal/hub/store"
+	"github.com/5sick/douve/internal/proto"
 	"github.com/5sick/douve/internal/termauth"
 )
 
@@ -68,8 +69,8 @@ func (s *Server) setPhase(r *restoreRun, phase string) {
 // beginRestore: 앱 서버에 서명을 보내 먼저 확인받는다 (서명이 틀리면 사본을 옮기지도 않는다).
 func (s *Server) beginRestore(r *restoreRun) {
 	s.setPhase(r, "prepare")
-	if !s.sendAgent(r.src, map[string]any{"type": "backup_restore", "rid": r.rid, "name": r.name, "created": r.created,
-		"sha256": r.sha256, "selection": map[string]any{"services": r.services, "host": r.host}, "auth": r.auth}) {
+	if !s.sendAgent(r.src, proto.Backup{Type: proto.BackupRestore, RID: r.rid, Name: r.name, Created: r.created, SHA256: r.sha256,
+		Selection: &proto.RestoreSel{Services: r.services, Host: r.host}, Auth: r.auth}) {
 		s.failRestore(r.rid, "서버가 Douve에 접속해 있지 않습니다")
 	}
 }
@@ -103,7 +104,7 @@ func (s *Server) failRestore(rid, why string) {
 		return
 	}
 	if r.phase != "safety" {
-		abort := map[string]any{"type": "backup_abort", "rid": rid}
+		abort := proto.Backup{Type: proto.BackupAbort, RID: rid}
 		s.sendAgent(r.src, abort)
 		s.sendAgent(r.target, abort)
 	}
@@ -164,42 +165,40 @@ func (s *Server) restoreNodeDisconnected(nodeID int64) {
 
 func (s *Server) restoreRoutes() {
 	// 앱 서버: 서명을 확인했다 → 받는 노드에 사본을 보내라고
-	s.onAgent("backup_restore_ready", func(nodeID int64, msg obj, _ []byte) any {
-		r := s.getRestore(msg.str("rid"), nodeID, true)
+	onAgentMsg(s, proto.BackupRestoreReady, func(nodeID int64, msg *proto.BackupResult) any {
+		r := s.getRestore(msg.RID, nodeID, true)
 		if r == nil || r.phase != "prepare" {
 			return nil
 		}
-		if !msg.boolOr("ok", false) {
-			s.failRestore(r.rid, store.Clip(msg.str("error"), 300))
+		if !msg.OK {
+			s.failRestore(r.rid, store.Clip(msg.Error, 300))
 			return nil
 		}
 		s.setPhase(r, "transfer")
-		if !s.sendAgent(r.target, map[string]any{"type": "backup_fetch", "rid": r.rid, "src_node": r.src, "name": r.name, "file": r.file}) {
+		if !s.sendAgent(r.target, proto.Backup{Type: proto.BackupFetch, RID: r.rid, SrcNode: r.src, Name: r.name, File: r.file}) {
 			s.failRestore(r.rid, "맡은 노드가 Douve에 접속해 있지 않습니다")
 		}
 		return nil
 	})
 	// 받는 노드 → 앱 서버: 조각 (Hub는 내용을 보지 않고 넘긴다)
-	s.onAgent("backup_fetch_data", func(nodeID int64, msg obj, _ []byte) any {
-		r := s.getRestore(msg.str("rid"), nodeID, false)
+	onAgentMsg(s, proto.BackupFetchData, func(nodeID int64, msg *proto.Backup) any {
+		r := s.getRestore(msg.RID, nodeID, false)
 		if r == nil || r.phase != "transfer" {
 			return nil
 		}
-		fwd := map[string]any{"type": "backup_restore_data", "rid": r.rid, "seq": msg.int("seq"), "data": msg.str("data"),
-			"last": msg.boolOr("last", false)}
-		if msg.boolOr("last", false) {
-			fwd["size"], fwd["sha256"], fwd["created"], fwd["mac"] = msg.int("size"), msg.str("sha256"), msg.int("created"),
-				store.Clip(msg.str("mac"), 128)
+		fwd := proto.Backup{Type: proto.BackupRestoreData, RID: r.rid, Seq: msg.Seq, Data: msg.Data, Last: msg.Last}
+		if msg.Last {
+			fwd.Size, fwd.SHA256, fwd.Created, fwd.MAC = msg.Size, msg.SHA256, msg.Created, store.Clip(msg.MAC, 128)
 		}
 		if !s.sendAgent(r.src, fwd) {
 			s.failRestore(r.rid, "서버 연결이 끊겼습니다")
 		}
 		return nil
 	})
-	s.onAgent("backup_fetch_done", func(nodeID int64, msg obj, _ []byte) any {
-		if r := s.getRestore(msg.str("rid"), nodeID, false); r != nil {
-			if !msg.boolOr("ok", false) {
-				s.failRestore(r.rid, "맡은 노드: "+store.Clip(msg.str("error"), 280))
+	onAgentMsg(s, proto.BackupFetchDone, func(nodeID int64, msg *proto.BackupResult) any {
+		if r := s.getRestore(msg.RID, nodeID, false); r != nil {
+			if !msg.OK {
+				s.failRestore(r.rid, "맡은 노드: "+store.Clip(msg.Error, 280))
 			} else {
 				s.setPhase(r, "restore") // 다 옮겼다 — 앱 서버가 확인하고 넣는 중
 			}
@@ -207,31 +206,31 @@ func (s *Server) restoreRoutes() {
 		return nil
 	})
 	// 앱 서버 → 받는 노드: 받았다
-	s.onAgent("backup_restore_ack", func(nodeID int64, msg obj, _ []byte) any {
-		if r := s.getRestore(msg.str("rid"), nodeID, true); r != nil {
-			s.sendAgent(r.target, map[string]any{"type": "backup_ack", "rid": r.rid, "seq": msg.int("seq")})
+	onAgentMsg(s, proto.BackupRestoreAck, func(nodeID int64, msg *proto.Backup) any {
+		if r := s.getRestore(msg.RID, nodeID, true); r != nil {
+			s.sendAgent(r.target, proto.Backup{Type: proto.BackupAck, RID: r.rid, Seq: msg.Seq})
 		}
 		return nil
 	})
-	s.onAgent("backup_restored", func(nodeID int64, msg obj, _ []byte) any {
-		r := s.getRestore(msg.str("rid"), nodeID, true)
+	onAgentMsg(s, proto.BackupRestored, func(nodeID int64, msg *proto.BackupResult) any {
+		r := s.getRestore(msg.RID, nodeID, true)
 		if r == nil {
 			return nil
 		}
-		if !msg.boolOr("ok", false) {
-			s.failRestore(r.rid, store.Clip(msg.str("error"), 300))
+		if !msg.OK {
+			s.failRestore(r.rid, store.Clip(msg.Error, 300))
 			return nil
 		}
 		s.bk.mu.Lock()
 		delete(s.bk.restores, r.rid)
 		s.bk.mu.Unlock()
-		res := cluster.M(msg["result"])
+		res := cluster.M(msg.Result)
 		result := map[string]any{"services": clipList(res["services"], 30, 100), "files": cluster.I(res["files"]),
 			"bytes": cluster.I(res["bytes"]), "notes": clipList(res["notes"], 30, 300)}
 		s.jobs.finish(r.rid, r.src, map[string]any{"ok": true, "result": result})
 		s.audit(uid(r.userID), "backup_restore", "", store.Clip(s.nodeName(r.src)+" "+r.name+" "+r.file, 300), s.now())
 		s.log.Info("되돌리기 완료", "backup", r.name, "file", r.file)
-		s.sendAgent(r.src, map[string]string{"type": "backup_scan"})
+		s.sendAgent(r.src, proto.Backup{Type: proto.BackupScan})
 		return nil
 	})
 

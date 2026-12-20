@@ -34,6 +34,7 @@ func usage() string {
 		"       douve-hub recovery-codes --help  (비상용 일회용 복구 코드)\n" +
 		"       douve-hub backup --help / restore --help  (DB·설정 백업과 복원)\n" +
 		"       douve-hub audit-verify  (감사 기록 해시 체인 확인)\n" +
+		"       douve-hub update --help  (릴리스로 Hub 갱신)\n" +
 		"  --config   설정 파일 (예: /etc/douve/hub.json)\n" +
 		"  --listen   수신 주소 (설정 파일 값보다 우선, 기본 127.0.0.1:8700)\n")
 }
@@ -44,7 +45,7 @@ func main() {
 		cmds := map[string]func([]string) int{
 			"invite": runInvite, "join-token": runJoinToken, "recovery-codes": runRecoveryCodes, "audit-verify": runAuditVerify,
 			"init": runInit, "install-service": runInstallService, "configure": runConfigure, "node-set": runNodeSet,
-			"service-add": runServiceAdd, "backup": runBackup, "restore": runRestore,
+			"service-add": runServiceAdd, "backup": runBackup, "restore": runRestore, "update": runUpdate,
 		}
 		if f, ok := cmds[args[0]]; ok {
 			os.Exit(f(args[1:]))

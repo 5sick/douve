@@ -93,13 +93,13 @@ func (s *Server) recordingRoutes() {
 		s.terms.mu.Unlock()
 		arr := []any{}
 		for i := 0; i < len(files) && len(arr) < 500; i++ {
-			m := recNameRe.FindStringSubmatch(files[i].name)
 			meta, ok := s.readRecMeta(files[i].name)
 			if !recVisible(r, meta, ok) || node != 0 && (!ok || meta.NodeID != node) {
 				continue
 			}
-			e := map[string]any{"name": files[i].name, "date": m[1], "time": m[2], "node": m[3], "user": m[4], "size": files[i].size,
-				"sid": m[5]}
+			m := recNameParts(files[i].name, meta, ok)
+			e := map[string]any{"name": files[i].name, "date": m[0], "time": m[1], "node": m[2], "user": m[3], "size": files[i].size,
+				"sid": m[4]}
 			if ok {
 				e["node_id"], e["node_name"], e["account"], e["email"], e["started"], e["ended"] =
 					meta.NodeID, meta.NodeName, meta.Account, meta.Email, meta.Started, meta.Ended
@@ -166,7 +166,7 @@ func (s *Server) recordingRoutes() {
 		if !found {
 			return
 		}
-		sid := recNameRe.FindStringSubmatch(name)[5]
+		sid := recNameParts(name, meta, ok)[4]
 		audit := []any{}
 		// LIKE는 _를 아무 글자로 보므로 instr·substr로 (세션 ID·서버 이름에 _가 있을 수 있다)
 		rows, err := s.db.QueryContext(r.Context(), "SELECT ts, event, ip, detail FROM audit_log WHERE "+

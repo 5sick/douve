@@ -42,6 +42,9 @@ E2E `tests/e2e/podman_user_flow.sh` 19개(root가 아닌 Agent = 자기 계정),
 (평소 건너뜀, node2에서 ubuntu 계정으로 통과: 주인·권한 유지, /etc/shadow 링크 거부, 덮어쓰기 /run/user/1001/douve 600).
 아직: 실제 rootless 컨테이너가 도는 앱으로 찾기·옮기기·배포 (podman compose + docker-compose 공급자).
 `sudo douve-agent deploy <앱>`(서버에서 직접)은 root 앱만 한다.
+앱 페이지의 다시 시작·최근 로그(12-13)도 계정 앱은 그 계정으로 실행한다(compose restart·logs, `systemctl --user restart`).
+계정 Quadlet 앱의 로그만 root가 journal에서 `_UID=<uid>`와 그 유닛으로 골라 읽는다(계정 journal은 설정에 따라 그 계정이 못 읽을 수 있어서).
+E2E `podman_user_flow.sh`에 포함.
 
 계정 앱은 그 계정이 바꿀 수 있는 파일과 명령이므로, root로 하면 안 되는 것들이 있다.
 - **명령은 그 계정으로.** `podman compose ...`를 `systemd-run --machine=<계정>@ --user`로.

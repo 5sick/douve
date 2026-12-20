@@ -107,7 +107,7 @@ func TestBackupRestoreFlow(t *testing.T) {
 	}
 	src.send(map[string]any{"type": "backup_fetch_data", "rid": rid, "seq": 0, "data": "XXXX"}) // 앱 서버가 보낸 조각은 무시
 	dst.send(map[string]any{"type": "backup_fetch_data", "rid": rid, "seq": 0, "data": "AAAA", "last": false})
-	if d := src.readType("backup_restore_data"); d["data"] != "AAAA" || d["seq"].(float64) != 0 {
+	if d := src.readType("backup_restore_data"); d["data"] != "AAAA" || d["seq"] != nil {
 		t.Fatal(d)
 	}
 	src.send(map[string]any{"type": "backup_restore_ack", "rid": rid, "seq": 0})

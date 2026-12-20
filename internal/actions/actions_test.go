@@ -8,10 +8,12 @@ import (
 // 고정 값 — 이미 서명된 문장과 맞아야 한다 (C++ Hub 시절부터 같은 값)
 func TestNamesMatchHub(t *testing.T) {
 	cases := map[string]string{
-		Import("nextcloud"): "app-import:nextcloud",
-		Deploy("nextcloud"): "app-deploy:nextcloud",
-		Uninstall:           "agent-uninstall",
-		Fix("ssh_password"): "fix:ssh_password",
+		Import("nextcloud"):    "app-import:nextcloud",
+		Deploy("nextcloud"):    "app-deploy:nextcloud",
+		Uninstall:              "agent-uninstall",
+		Restart("alice/notes"): "app-restart:alice/notes",
+		Logs("nextcloud"):      "app-logs:nextcloud",
+		Fix("ssh_password"):    "fix:ssh_password",
 		Reveal("nextcloud.mysql_password", "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"): "secret-reveal:nextcloud.mysql_password:6oZqdX5MOLq_qBJ8vppAnT4fk6AP8UiP9zX8-Rev_9A",
 	}
 	for got, want := range cases {

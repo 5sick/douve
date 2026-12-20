@@ -5,6 +5,7 @@ package live
 import (
 	"encoding/json"
 	"math"
+	"strings"
 	"sync"
 
 	"github.com/5sick/douve/internal/hub/store"
@@ -46,6 +47,32 @@ type AgentStats struct {
 	FDs        int64 `json:"fds"`
 	Goroutines int64 `json:"goroutines"`
 	EdgeConns  int64 `json:"edge_conns,omitempty"` // 입구로 열린 사용자 연결 (누수 기준을 이만큼 늘린다)
+	// Edge는 입구 상태다 (입구 역할인 서버만). Mode가 edge면 입구는 따로 도는 douve-edge이고 자원도 따로다.
+	Edge *EdgeStats `json:"edge,omitempty"`
+}
+
+// EdgeStats는 입구 프로세스의 상태·자원이다.
+type EdgeStats struct {
+	Mode          string `json:"mode"` // edge | agent
+	Rev           int64  `json:"rev,omitempty"`
+	Version       string `json:"version,omitempty"`
+	RSS           int64  `json:"rss,omitempty"`
+	Swap          int64  `json:"swap,omitempty"`
+	FDs           int64  `json:"fds,omitempty"`
+	Goroutines    int64  `json:"goroutines,omitempty"`
+	Conns         int64  `json:"conns,omitempty"`
+	Upgraded      int64  `json:"upgraded,omitempty"`
+	UpdateWaiting bool   `json:"update_waiting,omitempty"`
+	Error         string `json:"error,omitempty"`
+}
+
+func str(v any, limit int) string {
+	s, _ := v.(string)
+	if len(s) > limit {
+		// 한글이 중간에서 잘리지 않게 글자 경계에서 자른다
+		s = strings.ToValidUTF8(s[:limit], "")
+	}
+	return s
 }
 
 func num(v any) (float64, bool) {
@@ -109,6 +136,12 @@ func ParseSample(m map[string]any, now int64) (Sample, bool) {
 	if a := sub(m, "agent"); a != nil {
 		s.Agent = &AgentStats{RSS: max(0, i64(a["rss"])), Swap: max(0, i64(a["swap"])), FDs: max(0, i64(a["fds"])), Goroutines: max(0, i64(a["goroutines"])),
 			EdgeConns: max(0, i64(a["edge_conns"]))}
+		if e := sub(a, "edge"); e != nil {
+			wait, _ := e["update_waiting"].(bool)
+			s.Agent.Edge = &EdgeStats{Mode: str(e["mode"], 16), Rev: i64(e["rev"]), Version: str(e["version"], 64),
+				RSS: i64(e["rss"]), Swap: i64(e["swap"]), FDs: i64(e["fds"]), Goroutines: i64(e["goroutines"]),
+				Conns: i64(e["conns"]), Upgraded: i64(e["upgraded"]), UpdateWaiting: wait, Error: str(e["error"], 500)}
+		}
 	}
 	return s, true
 }

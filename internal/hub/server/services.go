@@ -13,6 +13,7 @@ import (
 
 	"github.com/5sick/douve/internal/hub/cluster"
 	"github.com/5sick/douve/internal/hub/store"
+	"github.com/5sick/douve/internal/proto"
 )
 
 // 서비스(공개 도메인) 관리 API, 입구(edge) 지정, 라우팅 표·터널 설정 전송, 서비스 상태 확인.
@@ -274,8 +275,9 @@ func (s *Server) tunnelURL() string {
 	return u + "/_douve/tunnel"
 }
 
-func (s *Server) buildTunnelConfig(n store.Node, services []store.Service) map[string]any {
-	allow, checks := []string{}, []any{}
+func (s *Server) buildTunnelConfig(n store.Node, services []store.Service) proto.TunnelConfig {
+	var allow []string
+	var checks []proto.HealthCheck
 	anySvc, loopback := false, false
 	for _, sv := range services {
 		if sv.NodeID == nil || *sv.NodeID != n.ID || sv.Kind != "proxy" || sv.Upstream == "" {
@@ -288,7 +290,7 @@ func (s *Server) buildTunnelConfig(n store.Node, services []store.Service) map[s
 		if sv.StripPrefix {
 			path = "/"
 		}
-		checks = append(checks, map[string]any{"upstream": sv.Upstream, "tls": sv.UpstreamTLS, "path": path})
+		checks = append(checks, proto.HealthCheck{Upstream: sv.Upstream, TLS: sv.UpstreamTLS, Path: path})
 	}
 	// 입구 자신이거나 서비스가 없으면 터널을 열지 않는다.
 	// 직통(direct)이어도 127.0.0.1 업스트림은 그 노드 안에서만 닿으니 터널이 필요하다.
@@ -296,7 +298,7 @@ func (s *Server) buildTunnelConfig(n store.Node, services []store.Service) map[s
 	if !n.Edge && anySvc && (n.ConnectMode != "direct" || loopback) {
 		url = s.tunnelURL()
 	}
-	return map[string]any{"type": "tunnel", "allow": allow, "checks": checks, "url": url}
+	return proto.TunnelConfig{Type: proto.Tunnel, Allow: allow, Checks: checks, URL: url}
 }
 
 // pushRoutes는 라우팅 표(입구)·터널 설정·공유기 포트(모든 노드)를 보낸다. nodeID 0이면 모든 노드.
@@ -366,7 +368,7 @@ func (s *Server) serviceJSON(sv store.Service, names map[int64]string) map[strin
 		"description": sv.Description, "icon": sv.Icon, "on_home": sv.OnHome, "position": sv.Position,
 		"path_prefix": sv.PathPrefix, "strip_prefix": sv.StripPrefix, "kind": sv.Kind, "redirect_to": sv.RedirectTo,
 		"upstream_tls": sv.UpstreamTLS, "host_header": sv.HostHeader, "timeout": sv.Timeout, "origin": sv.Origin,
-		"internal": sv.Internal, "external": sv.External,
+		"internal": sv.Internal, "external": sv.External, "diag": s.diag.get(sv.ID),
 		"icon_url": "/api/icons/service/" + itoa(sv.ID) + "?v=" + sv.Icon, "health": s.health.json(sv.ID)}
 }
 
@@ -420,7 +422,7 @@ func (o obj) intOr(k string, def int) int {
 }
 
 func (s *Server) serviceRoutes() {
-	s.onAgent("service_health", s.ingestServiceHealth)
+	s.onAgent(proto.ServiceHealth, s.ingestServiceHealth)
 	s.alertSources = append(s.alertSources, s.serviceAlerts)
 
 	s.route("GET /api/services", Operator, 0, func(w http.ResponseWriter, r *req) {
@@ -628,6 +630,7 @@ func (s *Server) serviceRoutes() {
 				detail += ", 외부"
 			}
 			s.audit(uid(r.Session.UserID), ev, s.clientIP(r.Request), detail+")", r.Now)
+			s.diag.forget(sv.ID) // 바뀐 설정에는 지난 점검이 맞지 않는다
 			s.pushRoutes()
 			writeJSON(w, 200, map[string]any{"ok": true, "id": sv.ID})
 		}
@@ -651,6 +654,7 @@ func (s *Server) serviceRoutes() {
 			return
 		}
 		s.health.forget(sv.ID)
+		s.diag.forget(sv.ID)
 		s.audit(uid(r.Session.UserID), "service_deleted", s.clientIP(r.Request), sv.Name+" "+sv.Host, r.Now)
 		s.pushRoutes()
 		ok(w)

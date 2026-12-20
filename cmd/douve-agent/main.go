@@ -2,7 +2,8 @@
 //
 //	douve-agent join --hub <주소> --token <토큰>   이 서버를 Hub에 등록
 //	douve-agent run                               Hub에 접속해 상태 전송 (systemd가 실행)
-//	douve-agent install-service                   systemd 유닛 설치
+//	douve-agent install-service                   systemd 유닛 설치 (Agent, 입구)
+//	douve-agent edge                              따로 도는 입구 (douve-edge 유닛이 실행)
 //	douve-agent status                            등록 정보 출력
 package main
 
@@ -34,8 +35,8 @@ import (
 	"github.com/5sick/douve/internal/agent/config"
 	"github.com/5sick/douve/internal/agent/ctl"
 	"github.com/5sick/douve/internal/agent/desk"
-	"github.com/5sick/douve/internal/agent/devnet"
 	"github.com/5sick/douve/internal/agent/edge"
+	"github.com/5sick/douve/internal/agent/edgeproc"
 	"github.com/5sick/douve/internal/agent/features"
 	"github.com/5sick/douve/internal/agent/files"
 	"github.com/5sick/douve/internal/agent/health"
@@ -50,6 +51,7 @@ import (
 	"github.com/5sick/douve/internal/agent/term"
 	"github.com/5sick/douve/internal/agent/tunnel"
 	"github.com/5sick/douve/internal/agent/update"
+	"github.com/5sick/douve/internal/proto"
 	"github.com/5sick/douve/internal/sign"
 	"github.com/5sick/douve/internal/termauth"
 	"github.com/5sick/douve/internal/version"
@@ -84,6 +86,13 @@ func main() {
 	if cmd == "install" { // 자체 옵션을 쓴다
 		if err := runInstall(args); err != nil {
 			fmt.Fprintln(os.Stderr, "douve-agent install:", err)
+			os.Exit(1)
+		}
+		return
+	}
+	if cmd == "edge" { // 따로 도는 입구 (douve-edge 유닛)
+		if err := runEdge(args, slog.New(slog.NewTextHandler(os.Stderr, nil))); err != nil {
+			fmt.Fprintln(os.Stderr, "douve-agent edge:", err)
 			os.Exit(1)
 		}
 		return
@@ -337,32 +346,29 @@ func run(paths config.Paths, log *slog.Logger) error {
 	log.Info("douve-agent 시작", "version", version.Version, "node", c.Name, "hub", c.HubURL)
 
 	// 입구(edge) 역할: Hub가 라우팅 표를 보내면 시작. 저장된 표가 있으면 Hub 접속 전에도 바로 서비스.
+	// systemd가 root로 띄운 Agent면 입구는 따로 도는 douve-edge 유닛이 맡는다 (Agent를 업데이트·재시작해도 연결 유지).
+	// docs/architecture.md "입구 프로세스"
 	edgeCfg, err := edge.LoadConfig(filepath.Join(paths.Dir, "edge.json"))
 	if err != nil {
 		return err
 	}
-	edgeMgr := edge.NewManager(edgeCfg, update.StateDir(), log.With("part", "edge"))
-	// 내부 길(기기 WireGuard): 입구가 되면 라우팅 표의 devnet대로 연다
-	gw, err := devnet.New(update.StateDir(), edgeMgr.Handler(), edgeMgr.GetCertificate, log.With("part", "devnet"))
-	if err != nil {
-		log.Warn("내부 길을 쓸 수 없음 (상태 디렉터리)", "err", err)
-	} else {
-		edgeMgr.OnDevnet(gw.Apply)
-		defer gw.Close()
-	}
+	role := newEdgeRole(ctx, edgeCfg, log)
 	hub := &hubLink{}
-	if gw != nil {
-		gw.OnChange = func() { go func() { _ = hub.send(devnetStatus(gw)) }() }
+	sendDevnet := func(send func(v any) error) {
+		if d := role.Devnet(); d != nil {
+			_ = send(devnetStatus(d))
+		}
 	}
-	edgeMgr.Start()
-	defer edgeMgr.Close()
+	role.OnDevnet(func() { go sendDevnet(hub.send) })
+	role.Start()
+	defer role.Close()
 
 	// 자동 업데이트로 막 올라온 판이면 Hub에 안정적으로 붙는지 지켜보고, 아니면 되돌린다
 	var updateWatch *update.Watcher
 	if exe, err := currentExecutable(); err != nil {
 		log.Warn("실행 파일 경로 확인 실패", "err", err)
 	} else if p := update.Startup(update.StateDir(), exe, log); p != nil {
-		updateWatch = update.NewWatcher(*p, exe, update.StateDir(), update.DefaultWatchOptions(c.HubURL, edgeMgr.Serving), log)
+		updateWatch = update.NewWatcher(*p, exe, update.StateDir(), update.DefaultWatchOptions(c.HubURL, role.Serving), log)
 		go func() {
 			if updateWatch.Run(ctx) == update.RolledBack {
 				os.Exit(1) // systemd가 이전 판을 띄운다
@@ -427,7 +433,7 @@ func run(paths config.Paths, log *slog.Logger) error {
 				}
 				for len(pending) > 0 {
 					n := min(len(pending), 200)
-					if hub.send(map[string]any{"type": "security", "events": pending[:n]}) != nil {
+					if hub.send(proto.SecurityEvents{Type: proto.Security, Events: pending[:n]}) != nil {
 						break
 					}
 					pending = pending[n:]
@@ -493,7 +499,7 @@ func run(paths config.Paths, log *slog.Logger) error {
 		checkMu.Lock()
 		res := checker.All(ctx)
 		checkMu.Unlock()
-		_ = hub.send(map[string]any{"type": "checkup", "results": res, "at": time.Now().Unix()})
+		_ = hub.send(proto.Checkup{Type: proto.CheckupResults, Results: res, At: time.Now().Unix()})
 	}
 	if checker != nil {
 		go func() {
@@ -538,28 +544,26 @@ func run(paths config.Paths, log *slog.Logger) error {
 	}()
 
 	// 내부 길 상태(기기별 마지막 연결) 30초마다
-	if gw != nil {
-		go func() {
-			t := time.NewTicker(30 * time.Second)
-			defer t.Stop()
-			for {
-				select {
-				case <-ctx.Done():
-					return
-				case <-t.C:
-					if gw.Running() {
-						_ = hub.send(devnetStatus(gw))
-					}
+	go func() {
+		t := time.NewTicker(30 * time.Second)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				if d := role.Devnet(); d != nil && d.Running {
+					_ = hub.send(devnetStatus(d))
 				}
 			}
-		}()
-	}
+		}
+	}()
 
 	// 공유기 포트 자동 열기 (Hub가 원하는 포트만, 허용 목록 안에서)
 	var lastPortmap atomic.Value // portmap.Status
 	pm := portmap.NewManager(log.With("part", "portmap"), func(s portmap.Status) {
 		lastPortmap.Store(s)
-		_ = hub.send(map[string]any{"type": "portmap_status", "status": s})
+		_ = hub.send(proto.Status{Type: proto.PortmapStatus, Status: s})
 	})
 	if a := os.Getenv("DOUVE_TEST_NATPMP"); a != "" { // 시험용: 가짜 공유기
 		pm.Opts = portmap.Options{Gateway: net.ParseIP("127.0.0.1"), NATPMP: a, SSDP: "127.0.0.1:9", Timeout: time.Second}
@@ -587,9 +591,9 @@ func run(paths config.Paths, log *slog.Logger) error {
 			router["error"] = err.Error()
 		}
 		dcancel()
-		msg := map[string]any{"type": "reach", "outbound_ip": out, "stun": st, "router": router, "at": time.Now().Unix()}
-		if t := edgeMgr.Handler().Table(); t != nil && !t.Disabled {
-			msg["tunnels"] = edgeMgr.Handler().Tunnels().ConnectedNodes()
+		msg := proto.ReachReport{Type: proto.Reach, OutboundIP: out, STUN: st, Router: router, At: time.Now().Unix()}
+		if tun := role.Tunnels(); tun != nil { // 없음(입구 아님)과 빈 목록(터널 없음)을 Hub가 가른다
+			msg.Tunnels = tun
 		}
 		_ = hub.send(msg)
 	}
@@ -629,13 +633,14 @@ func run(paths config.Paths, log *slog.Logger) error {
 			if len(list) == 0 || !features.Get().ServiceChecks {
 				continue
 			}
-			_ = hub.send(map[string]any{"type": "service_health", "results": health.Run(ctx, list)})
+			_ = hub.send(proto.Status{Type: proto.ServiceHealth, Results: health.Run(ctx, list)})
 		}
 	}()
 
 	desks, deskGrants := desk.New(), desk.NewGrants()
 	runErr := client.Run(ctx, c, key, client.Handlers{
-		EdgeConns:     edgeMgr.Conns,
+		EdgeConns:     role.Conns,
+		EdgeStats:     role.Stats,
 		TerminalUsers: terms.AllowedUsers,
 		Desktop: func() any {
 			if !features.Get().Desktop {
@@ -658,11 +663,9 @@ func run(paths config.Paths, log *slog.Logger) error {
 			terms.SetSender(send)
 			fileSend.Store(files.Sender(send))
 			hub.set(send)
-			if gw != nil {
-				_ = send(devnetStatus(gw))
-			}
+			sendDevnet(send)
 			if s, ok := lastPortmap.Load().(portmap.Status); ok {
-				_ = send(map[string]any{"type": "portmap_status", "status": s})
+				_ = send(proto.Status{Type: proto.PortmapStatus, Status: s})
 			}
 		},
 		Disconnected: func() {
@@ -687,77 +690,69 @@ func run(paths config.Paths, log *slog.Logger) error {
 			if json.Unmarshal(raw, &m) != nil {
 				return
 			}
-			if typ == "tunnel" {
-				var tm struct {
-					URL    string         `json:"url"`
-					Allow  []string       `json:"allow"`
-					Checks []health.Check `json:"checks"`
-				}
+			if typ == proto.Tunnel {
+				var tm proto.TunnelConfig
 				if json.Unmarshal(raw, &tm) == nil {
 					log.Debug("터널 설정 수신", "url", tm.URL, "allow", len(tm.Allow))
 					tun.Configure(tm.URL, tm.Allow)
+					list := make([]health.Check, 0, len(tm.Checks))
+					for _, hc := range tm.Checks {
+						list = append(list, health.Check(hc))
+					}
 					checksMu.Lock()
-					checks = tm.Checks
+					checks = list
 					checksMu.Unlock()
 				}
 				return
 			}
-			if typ == "portmap" {
-				var pmm struct {
-					Mappings []portmap.Mapping `json:"mappings"`
-				}
+			if typ == proto.Portmap {
+				var pmm proto.PortmapConfig
 				if json.Unmarshal(raw, &pmm) == nil {
-					pm.Set(pmm.Mappings)
+					list := make([]portmap.Mapping, 0, len(pmm.Mappings))
+					for _, mp := range pmm.Mappings {
+						list = append(list, portmap.Mapping(mp))
+					}
+					pm.Set(list)
 				}
 				return
 			}
-			if typ == "term_trust" {
-				var tm struct {
-					Records []termauth.Record `json:"records"`
-				}
+			if typ == proto.TermTrust {
+				var tm proto.TrustRecords
 				if json.Unmarshal(raw, &tm) != nil {
 					return
 				}
 				changed, err := trust.Apply(tm.Records)
-				st := map[string]any{"type": "trust_status", "version": 0}
+				st := proto.TrustState{Type: proto.TrustStatus}
 				if cur := trust.Current(); cur != nil {
-					st["version"] = cur.Version
+					st.Version = cur.Version
 					if changed {
 						log.Info("터미널 신뢰 목록 갱신", "version", cur.Version, "keys", len(cur.Keys))
 					}
 				}
 				if err != nil {
 					log.Warn("터미널 신뢰 목록 변경 거부", "err", err)
-					st["error"] = err.Error()
+					st.Error = err.Error()
 				}
 				_ = hub.send(st)
 				return
 			}
 			if strings.HasPrefix(typ, "file_") {
-				var fm struct {
-					SID    string             `json:"sid"`
-					User   string             `json:"user"`
-					Path   string             `json:"path"`
-					Size   int64              `json:"size"`
-					SHA256 string             `json:"sha256"`
-					Data   string             `json:"data"`
-					Auth   *termauth.OpenAuth `json:"auth"`
-				}
+				var fm proto.File
 				if json.Unmarshal(raw, &fm) != nil {
 					return
 				}
 				deny := func(err error) {
 					log.Warn("파일 전송 거부", "user", fm.User, "path", fm.Path, "err", err)
-					_ = hub.send(map[string]any{"type": "file_error", "sid": fm.SID, "error": err.Error()})
+					_ = hub.send(proto.File{Type: proto.FileError, SID: fm.SID, Error: err.Error()})
 				}
 				switch typ {
-				case "file_put", "file_get":
+				case proto.FilePut, proto.FileGet:
 					if !features.Get().Terminal {
 						deny(errors.New("이 서버에서 웹 터미널(파일 포함)이 꺼져 있습니다"))
 						return
 					}
 					action := files.GetAction(fm.User, fm.Path)
-					if typ == "file_put" {
+					if typ == proto.FilePut {
 						action = files.PutAction(fm.User, fm.Size, fm.SHA256, fm.Path)
 					}
 					who, err := trust.CheckAction(c.NodeID, action, fm.Auth)
@@ -766,37 +761,35 @@ func run(paths config.Paths, log *slog.Logger) error {
 						return
 					}
 					log.Info("파일 전송 서명 확인", "op", typ, "user", fm.User, "path", fm.Path, "by", who)
-					if typ == "file_put" {
-						fileMgr.Put(fm.SID, fm.User, fm.Path, fm.Size, fm.SHA256)
+					if typ == proto.FilePut {
+						fileMgr.Put(fm.SID, fm.User, fm.Path, fm.Size, fm.SHA256, fm.AckEvery)
 					} else {
-						go fileMgr.Get(fm.SID, fm.User, fm.Path)
+						go fileMgr.Get(fm.SID, fm.User, fm.Path, fm.Window)
 					}
-				case "file_chunk":
+				case proto.FileChunk:
 					fileMgr.Chunk(fm.SID, fm.Data)
-				case "file_end":
+				case proto.FileEnd:
 					go fileMgr.End(fm.SID)
-				case "file_cancel":
+				case proto.FileCancel:
 					fileMgr.Cancel(fm.SID)
+				case proto.FileWindow:
+					fileMgr.Window(fm.SID, fm.Bytes)
 				}
 				return
 			}
-			if typ == "reach_run" {
+			if typ == proto.ReachRun {
 				go runReach()
 				return
 			}
-			if typ == "reach_probe" {
+			if typ == proto.ReachProbe {
 				// 외부 접속 검증의 "밖": 다른 서버의 공인 주소로 접속해 본다. 이 Agent가 내부망 스캐너로 쓰이지
 				// 않게 공인 IP와 22·80·443만.
-				var pr struct {
-					RID   string `json:"rid"`
-					Host  string `json:"host"`
-					Ports []int  `json:"ports"`
-				}
+				var pr proto.Probe
 				if json.Unmarshal(raw, &pr) != nil {
 					return
 				}
 				go func() {
-					res := map[string]any{"type": "reach_probe_result", "rid": pr.RID}
+					res := proto.Probe{Type: proto.ReachProbeResult, RID: pr.RID} // results가 있으면 시험함, error만 있으면 거절
 					ip, err := netip.ParseAddr(pr.Host)
 					var ports []int
 					for _, p := range pr.Ports {
@@ -805,17 +798,17 @@ func run(paths config.Paths, log *slog.Logger) error {
 						}
 					}
 					if err != nil || !ip.Is4() || ip.IsPrivate() || ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsUnspecified() || netip.MustParsePrefix("100.64.0.0/10").Contains(ip) {
-						res["error"] = "공인 IP만 시험할 수 있습니다"
+						res.Error = "공인 IP만 시험할 수 있습니다"
 					} else {
 						pctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-						res["results"] = reach.Probe(pctx, ip.String(), ports, 5*time.Second)
+						res.Results = reach.Probe(pctx, ip.String(), ports, 5*time.Second)
 						cancel()
 					}
 					_ = hub.send(res)
 				}()
 				return
 			}
-			if typ == "checkup_run" {
+			if typ == proto.CheckupRun {
 				go runCheckup()
 				return
 			}
@@ -828,23 +821,20 @@ func run(paths config.Paths, log *slog.Logger) error {
 			if backupRT.handle(ctx, typ, raw) {
 				return
 			}
-			if typ == "agent_uninstall" {
-				var um struct {
-					RID  string             `json:"rid"`
-					Auth *termauth.OpenAuth `json:"auth"`
-				}
+			if typ == proto.Uninstall {
+				var um proto.App
 				if json.Unmarshal(raw, &um) != nil {
 					return
 				}
-				reply := map[string]any{"type": "app_done", "rid": um.RID, "op": "agent_uninstall"}
+				reply := proto.AppDone{Type: proto.AppDoneMsg, RID: um.RID, Op: proto.Uninstall}
 				who, err := trust.CheckAction(c.NodeID, uninstallAction, um.Auth)
 				if err == nil && os.Geteuid() != 0 {
 					err = errors.New("root가 아니라 스스로 지울 수 없습니다 (sudo douve-agent uninstall)")
 				}
-				reply["ok"] = err == nil
+				reply.OK = err == nil
 				if err != nil {
 					log.Warn("원격 제거 거부", "err", err)
-					reply["error"] = err.Error()
+					reply.Error = err.Error()
 					_ = hub.send(reply)
 					return
 				}
@@ -865,17 +855,13 @@ func run(paths config.Paths, log *slog.Logger) error {
 				}()
 				return
 			}
-			if typ == "checkup_fix" {
-				var fm struct {
-					RID   string             `json:"rid"`
-					Check string             `json:"check"`
-					Auth  *termauth.OpenAuth `json:"auth"`
-				}
+			if typ == proto.CheckupFix {
+				var fm proto.Checkup
 				if json.Unmarshal(raw, &fm) != nil {
 					return
 				}
 				go func() {
-					reply := map[string]any{"type": "checkup_fixed", "rid": fm.RID, "check": fm.Check}
+					reply := proto.CheckupFixReply{Type: proto.CheckupFixed, RID: fm.RID, Check: fm.Check}
 					who, err := trust.CheckAction(c.NodeID, actions.Fix(fm.Check), fm.Auth)
 					switch {
 					case err != nil:
@@ -894,11 +880,11 @@ func run(paths config.Paths, log *slog.Logger) error {
 							msg, err = fixOutsideSandbox(ctx, fm.Check)
 						}
 						checkMu.Unlock()
-						reply["message"] = msg
+						reply.Message = msg
 					}
-					reply["ok"] = err == nil
+					reply.OK = err == nil
 					if err != nil {
-						reply["error"] = err.Error()
+						reply.Error = err.Error()
 					}
 					_ = hub.send(reply)
 					runCheckup()
@@ -915,15 +901,15 @@ func run(paths config.Paths, log *slog.Logger) error {
 				return
 			}
 			switch typ {
-			case "term_open":
+			case proto.TermOpen:
 				if !features.Get().Terminal {
-					_ = hub.send(map[string]any{"type": "term_exit", "sid": m.SID, "code": -1, "error": "이 서버에서 웹 터미널이 꺼져 있습니다"})
+					_ = hub.send(proto.Term{Type: proto.TermExit, SID: m.SID, Code: -1, Error: "이 서버에서 웹 터미널이 꺼져 있습니다"})
 					return
 				}
 				who, member, err := trust.CheckOpen(c.NodeID, m.User, m.Auth)
 				if err != nil {
 					log.Warn("터미널 열기 거부 (패스키 서명 확인 실패)", "user", m.User, "err", err)
-					_ = hub.send(map[string]any{"type": "term_exit", "sid": m.SID, "code": -1, "error": err.Error()})
+					_ = hub.send(proto.Term{Type: proto.TermExit, SID: m.SID, Code: -1, Error: err.Error()})
 					return
 				}
 				log.Info("터미널 열기 서명 확인", "sid", m.SID, "user", m.User, "by", who, "member", member)
@@ -931,7 +917,7 @@ func run(paths config.Paths, log *slog.Logger) error {
 			case "ssh_open": // douve ssh: 서명 확인 → 이 접속 전용 sshd -i를 통로에 잇는다 (docs/douve-ssh.md)
 				go func() {
 					fail := func(why string) {
-						_ = hub.send(map[string]any{"type": "ssh_error", "sid": m.SID, "error": why})
+						_ = hub.send(proto.SSH{Type: proto.SSHError, SID: m.SID, Error: why})
 					}
 					if !features.Get().Terminal {
 						fail("이 서버에서 터미널 접속이 꺼져 있습니다")
@@ -971,7 +957,7 @@ func run(paths config.Paths, log *slog.Logger) error {
 			case "desk_prepare": // 원격 화면: 서명 확인 → 화면 세션 준비 (docs/desktop.md)
 				go func() {
 					fail := func(why string) {
-						_ = hub.send(map[string]any{"type": "desk_error", "sid": m.SID, "error": why})
+						_ = hub.send(proto.Desk{Type: proto.DeskError, SID: m.SID, Error: why})
 					}
 					if !features.Get().Desktop {
 						fail("이 서버에서 원격 화면이 꺼져 있습니다")
@@ -994,7 +980,7 @@ func run(paths config.Paths, log *slog.Logger) error {
 						return
 					}
 					deskGrants.Put(m.SID, m.User)
-					_ = hub.send(map[string]any{"type": "desk_ready", "sid": m.SID, "warning": desks.Warning(m.User)})
+					_ = hub.send(proto.Desk{Type: proto.DeskReady, SID: m.SID, Warning: desks.Warning(m.User)})
 				}()
 			case "desk_connect": // 서명을 확인해 둔 접속만, 한 번만 잇는다
 				account, okGrant := deskGrants.Take(m.SID)
@@ -1021,19 +1007,26 @@ func run(paths config.Paths, log *slog.Logger) error {
 			case "desk_stop":
 				if features.Get().Desktop && desk.ValidAccount(m.User) {
 					log.Info("원격 화면 세션 끝내기", "user", m.User)
-					if err := desks.Stop(m.User); err != nil {
-						log.Warn("원격 화면 세션 끝내기 실패", "user", m.User, "err", err)
-					}
+					// systemctl은 D-Bus가 멈추면 기다릴 수 있다: Hub 메시지 읽기를 막지 않게 따로
+					go func(account string) {
+						if err := desks.Stop(account); err != nil {
+							log.Warn("원격 화면 세션 끝내기 실패", "user", account, "err", err)
+						}
+					}(m.User)
 				}
-			case "term_in":
+			case proto.TermIn:
 				terms.Input(m.SID, m.Data)
-			case "term_resize":
+			case proto.TermResize:
 				terms.Resize(m.SID, m.Cols, m.Rows)
-			case "term_close":
+			case proto.TermClose:
 				terms.Close(m.SID)
-			case "term_cwd": // 화면의 파일 올리기·내려받기 기본 폴더 (지금 셸이 있는 폴더)
+			case proto.TermPause: // 흐름 제어: 브라우저가 느려 Hub에 출력이 쌓임
+				terms.Pause(m.SID)
+			case proto.TermResume:
+				terms.Resume(m.SID)
+			case proto.TermCwd: // 화면의 파일 올리기·내려받기 기본 폴더 (지금 셸이 있는 폴더)
 				go func(sid string) {
-					_ = hub.send(map[string]any{"type": "term_cwd", "sid": sid, "path": terms.Cwd(sid)})
+					_ = hub.send(proto.Term{Type: proto.TermCwd, SID: sid, Path: terms.Cwd(sid)})
 				}(m.SID)
 			}
 		},
@@ -1043,7 +1036,7 @@ func run(paths config.Paths, log *slog.Logger) error {
 				log.Warn("라우팅 표 형식 오류", "err", err)
 				return
 			}
-			if err := edgeMgr.Apply(&t); err != nil {
+			if err := role.Apply(&t); err != nil {
 				log.Warn("라우팅 표 거부", "err", err)
 			}
 		},
@@ -1052,7 +1045,7 @@ func run(paths config.Paths, log *slog.Logger) error {
 		// 프로세스를 끝내고 systemd 재시작(수 초)을 기다리는 대신 같은 PID에서 새 실행 파일로 바로 교체한다.
 		// 입구(80/443)가 끊기는 시간이 수십 ms로 줄어든다. exec는 defer를 실행하지 않으므로 직접 정리.
 		terms.CloseAll()
-		edgeMgr.Close()
+		role.Close() // Agent 안 입구만 멈춘다 (따로 도는 입구는 그대로)
 		exe, err := currentExecutable()
 		if err == nil {
 			err = syscall.Exec(exe, os.Args, os.Environ())
@@ -1091,8 +1084,8 @@ func refreshUnit(ctx context.Context, log *slog.Logger) {
 	log.Info("systemd 유닛을 새로 썼습니다 (다음 시작부터 적용)")
 }
 
-func devnetStatus(gw *devnet.Gateway) map[string]any {
-	return map[string]any{"type": "devnet_status", "pubkey": gw.PublicKey(), "running": gw.Running(), "peers": gw.Status()}
+func devnetStatus(d *edgeproc.DevnetStatus) proto.Devnet {
+	return proto.Devnet{Type: proto.DevnetStatus, Pubkey: d.PubKey, Running: d.Running, Peers: d.Peers}
 }
 
 // fixOutsideSandbox는 고치기를 Agent 샌드박스(ProtectSystem=strict 등) 밖, PID1이 만든 새 유닛에서

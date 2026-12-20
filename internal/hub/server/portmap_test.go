@@ -13,7 +13,7 @@ func TestPortmapNeedsFeature(t *testing.T) {
 	store.SetNodeEdge(s.db, id, true)
 	store.SetNodePortForward(s.db, id, true)
 	n, _ := store.FindNode(s.db, id)
-	count := func() int { return len(s.portmapFor(n)["mappings"].([]any)) }
+	count := func() int { return len(s.portmapFor(n).Mappings) }
 	if s.settings.Features().PortForward || count() != 0 {
 		t.Fatal("기본으로 켜져 있음")
 	}

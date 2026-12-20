@@ -88,7 +88,7 @@ func Uninstall(o UninstallOptions, in io.Reader, out io.Writer) error {
 
 	u.say("지울 것:")
 	if agentHere {
-		u.say("  Agent: 서비스, /usr/local/bin/douve-agent")
+		u.say("  Agent: 서비스, /usr/local/bin/douve-agent (입구 역할이면 douve-edge 서비스·실행 파일도)")
 		if !o.KeepData {
 			u.say("         /etc/douve-agent (등록 정보·키), /var/lib/douve-agent (터미널 신뢰 목록, 보관함 키)")
 			u.say("  ⚠ 보관함 키를 지우면 이 서버의 보관함 값을 다시 풀 수 없습니다. 앱 파일의 douve:이름은 그대로라,")
@@ -132,11 +132,14 @@ func Uninstall(o UninstallOptions, in io.Reader, out io.Writer) error {
 		}
 	}
 	if agentHere {
+		u.stopService("douve-edge") // 따로 도는 입구 (입구 역할인 서버)
 		u.stopService("douve-agent")
+		u.removeBinaries("douve-edge")
 		u.removeBinaries("douve-agent")
-		u.remove("/run/douve-agent")
+		u.remove("/run/douve-agent", "/run/douve-edge")
 		if !o.KeepData {
-			u.remove("/etc/douve-agent", "/var/lib/douve-agent", "/var/lib/private/douve-agent")
+			u.remove("/etc/douve-agent", "/var/lib/douve-agent", "/var/lib/private/douve-agent",
+				"/var/lib/douve-edge", "/var/lib/private/douve-edge")
 		}
 	}
 	u.say("\n완료.")

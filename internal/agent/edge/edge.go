@@ -341,11 +341,34 @@ type Config struct {
 	FallbackCerts []CertFiles `json:"fallback_certs"`
 	// 시험용: HTTPAddr에서 TLS 없이 프록시 (https 리다이렉트 대신)
 	ServePlain bool `json:"serve_plain"`
+	// 입구를 어디서 돌릴지: "" 또는 "auto"(root·systemd면 따로 도는 douve-edge 유닛, 아니면 Agent 안),
+	// "agent"(예전처럼 Agent 안), "edge"(항상 따로). docs/architecture.md "입구 프로세스"
+	Process string `json:"process,omitempty"`
+	// 따로 도는 입구가 받은 대체 인증서 내용 (edge.json에 쓰지 않는다: Agent가 FallbackCerts 파일을 읽어 넘긴다)
+	FallbackPEM []CertPEM `json:"-"`
 }
 
 type CertFiles struct {
 	Cert string `json:"cert"`
 	Key  string `json:"key"`
+}
+
+// CertPEM은 인증서·개인키 내용 (PEM).
+type CertPEM struct {
+	Cert []byte `json:"cert"`
+	Key  []byte `json:"key"`
+}
+
+// Listen은 포트·인증서 발급 설정만 남긴 사본이다 (이것이 바뀌면 입구 수신을 다시 시작해야 한다).
+func (c *Config) Listen() Config {
+	return Config{HTTPAddr: c.HTTPAddr, HTTPSAddr: c.HTTPSAddr, ACME: c.ACME, ACMEDirectory: c.ACMEDirectory, ServePlain: c.ServePlain}
+}
+
+// SameListen은 두 설정의 포트·인증서 발급 설정이 같은지다.
+func SameListen(a, b *Config) bool {
+	x, y := a.Listen(), b.Listen()
+	return x.HTTPAddr == y.HTTPAddr && x.HTTPSAddr == y.HTTPSAddr && x.acmeEnabled() == y.acmeEnabled() &&
+		x.ACMEDirectory == y.ACMEDirectory && x.ServePlain == y.ServePlain
 }
 
 func (c *Config) acmeEnabled() bool { return c.ACME == nil || *c.ACME }
@@ -367,6 +390,11 @@ func LoadConfig(path string) (*Config, error) {
 	}
 	if c.HTTPSAddr == "" && !c.ServePlain {
 		c.HTTPSAddr = ":443"
+	}
+	switch c.Process {
+	case "", "auto", "agent", "edge":
+	default:
+		return nil, fmt.Errorf("%s: process는 auto·agent·edge 중 하나 (%q)", path, c.Process)
 	}
 	return c, nil
 }

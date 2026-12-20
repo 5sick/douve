@@ -173,3 +173,40 @@ func TestAccountChangeByPackageUpdate(t *testing.T) {
 		t.Fatalf("%s %q", severity, summary)
 	}
 }
+
+// SSH 로그인 실패는 IP가 달라도 서버마다 이슈 하나·알림 한 번 (12-13). 알림 둘째 줄에 할 일.
+func TestSSHFailGroupedPerNode(t *testing.T) {
+	db := secDB(t)
+	ctx := SecurityContext{NodeID: 1, NodeName: "n1"}
+	fail := func(ip string) []SecurityEvent {
+		return []SecurityEvent{sev("ssh_fail", map[string]any{"ip": ip, "count": "7"}, "SSH 로그인 실패 7회 ("+ip+")", 100, "")}
+	}
+	notes, _ := db.IngestSecurity(ctx, fail("1.2.3.4"), 1000)
+	if len(notes) != 1 || !strings.Contains(notes[0], "\n할 일: ") {
+		t.Fatalf("첫 알림 %q", notes)
+	}
+	notes, _ = db.IngestSecurity(ctx, fail("5.6.7.8"), 1100)
+	if len(notes) != 0 {
+		t.Fatalf("다른 IP라고 또 알림 %q", notes)
+	}
+	var n, count int
+	var summary string
+	db.QueryRow("SELECT COUNT(*), MAX(count), MAX(summary) FROM security_issues WHERE kind = 'ssh_fail'").Scan(&n, &count, &summary)
+	if n != 1 || count != 2 || !strings.Contains(summary, "5.6.7.8") {
+		t.Fatalf("이슈 %d개, %d회, %q", n, count, summary)
+	}
+	// 다른 서버는 따로
+	db.Exec("INSERT INTO nodes (id, name, pubkey, created_at) VALUES (2, 'n2', x'01', 0)")
+	if notes, _ := db.IngestSecurity(SecurityContext{NodeID: 2, NodeName: "n2"}, fail("1.2.3.4"), 1200); len(notes) != 1 {
+		t.Fatalf("다른 서버 알림 %q", notes)
+	}
+	// 할 일은 종류마다 있다
+	for _, k := range []string{"ssh_fail", "ssh_login", "sudo", "su", "account", "file_changed", "port_opened"} {
+		if SecurityTodo(k, "warn", "") == "" {
+			t.Errorf("%s 할 일 없음", k)
+		}
+	}
+	if SecurityTodo("account", "warn", "account|1|pkg|dnf-automatic.service|groupadd|x") == SecurityTodo("account", "crit", "account|1|x") {
+		t.Error("자동 업데이트 계정 변경과 그 밖의 계정 변경이 같은 안내")
+	}
+}

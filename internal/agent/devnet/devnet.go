@@ -69,6 +69,16 @@ type Gateway struct {
 	closers []func()
 }
 
+// PublicKeyFromState는 상태 디렉터리의 개인키로 공개키를 낸다 (없으면 만든다). 입구가 따로 돌 때 아직 입구가 아닌
+// 서버의 Agent가 Hub에 알릴 공개키다. 입구를 처음 띄울 때 이 키를 넘겨주므로 공개키가 바뀌지 않는다.
+func PublicKeyFromState(stateDir string) (string, error) {
+	g, err := New(stateDir, nil, nil, nil)
+	if err != nil {
+		return "", err
+	}
+	return g.pub, nil
+}
+
 // New는 상태 디렉터리의 개인키를 읽거나 새로 만든다.
 func New(stateDir string, proxy Proxy, getCert func(*tls.ClientHelloInfo) (*tls.Certificate, error), log *slog.Logger) (*Gateway, error) {
 	g := &Gateway{log: log, proxy: proxy, getCert: getCert, Upstream: systemResolver}

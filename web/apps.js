@@ -55,6 +55,8 @@ async function vaultOpen(pair, myPub, boxB64u, aad) {
 }
 
 let appsState = { nodes: [] };
+// 관리자만 비밀값·보관함을 다룬다. 운영자(그 서버 권한)는 상태·서비스·백업 상태와 최근 로그·다시 시작만 (Hub가 비밀값을 보내지 않음)
+const canManage = () => appsState.manage !== false;
 
 const actionError = signErrorText;
 
@@ -96,6 +98,7 @@ function backupTag(node, app) {
   const jobs = app.backups || [];
   const now = Date.now() / 1000;
   if (!jobs.length) {
+    if (!canManage()) return el('span', { class: 'tag sev-warn', text: '백업 없음' });
     const a = el('a', { class: 'tag sev-warn', href: `/backups#new=${node.id}:${encodeURIComponent(app.owner ? `${app.owner}/${app.name}` : app.name)}`, text: '백업 없음' });
     a.title = '이 앱의 백업 작업이 없습니다. 눌러서 추가합니다';
     return a;
@@ -110,7 +113,7 @@ function backupTag(node, app) {
   else if (rank(worst) === 1) [text, cls] = [`백업 밀림 · ${ago}`, 'sev-warn'];
   else if (!worst.enabled) [text, cls] = [`백업 꺼짐 · ${ago}`, 'sev-warn'];
   else [text, cls] = [`백업 ${ago} ✓`, ''];
-  const a = el('a', { class: `tag ${cls}`, href: '/backups', text });
+  const a = canManage() ? el('a', { class: `tag ${cls}`, href: '/backups', text }) : el('span', { class: `tag ${cls}`, text });
   a.title = jobs.map((j) => j.name).join(', ');
   return a;
 }
@@ -147,7 +150,7 @@ function appCard(node, app) {
   if (app.owner) meta.push(el('span', { text: `계정 ${app.owner}` }));
   for (const ad of app.addresses || []) meta.push(el('a', { href: addrURL(ad), target: '_blank', rel: 'noopener', 'data-no-i18n': '', text: ad.host }));
   const head = el('div', { class: 'li-row' }, [title,
-    el('div', { class: 'row tags' }, [runState(app), secretStatus(node, app), backupTag(node, app)])]);
+    el('div', { class: 'row tags' }, [runState(app), ...(canManage() ? [secretStatus(node, app)] : []), backupTag(node, app)])]);
   const kids = [head];
   if (meta.length) kids.push(el('div', { class: 'meta' }, meta.flatMap((m, i) => (i ? [' · ', m] : [m]))));
   if ((app.unfilled || []).length) kids.push(el('div', { class: 'meta warn-line', text: '보관함 값 없이 실행 중 — 다시 배포하세요' }));
@@ -194,44 +197,6 @@ function secretsBody(node, app) {
   return [...unfilled, ...body, ...foot];
 }
 
-// 셸에 그대로 붙여 넣을 수 있게 (공백·따옴표가 있는 경로)
-const shq = (v) => (/^[A-Za-z0-9_./@:=+-]+$/.test(v) ? v : `'${v.replace(/'/g, `'\\''`)}'`);
-
-// 그 서버 터미널에서 칠 명령: 로그·다시 시작·상태. 계정 앱은 그 계정의 Podman으로.
-function appCommands(app) {
-  const out = [];
-  const first = (app.containers || [])[0]?.name;
-  if (app.kind === 'quadlet') {
-    const u = shq(app.unit);
-    if (app.owner) {
-      out.push(['로그', `journalctl --user-unit ${u} -f -n 100`]);
-      out.push(['재시작', `systemctl --user -M ${app.owner}@ restart ${u}`]);
-      out.push(['상태', `systemctl --user -M ${app.owner}@ status ${u}`]);
-    } else {
-      out.push(['로그', `journalctl -u ${u} -f -n 100`]);
-      out.push(['재시작', `systemctl restart ${u}`]);
-      out.push(['상태', `systemctl status ${u}`]);
-    }
-    out.push(['설정 파일', (app.files || [])[0] || app.dir]);
-    return out;
-  }
-  if (app.owner) {
-    const pre = `sudo -u ${app.owner} env XDG_RUNTIME_DIR=/run/user/$(id -u ${app.owner}) podman`;
-    if (first) out.push(['로그', `${pre} logs -f --tail 100 ${shq(first)}`]);
-    const names = (app.containers || []).map((c) => shq(c.name)).join(' ');
-    if (names) out.push(['재시작', `${pre} restart ${names}`]);
-    out.push(['목록', `${pre} ps -a --filter label=com.docker.compose.project=${shq(app.name)}`]);
-  } else {
-    const bin = app.engine === 'podman' ? 'podman' : 'docker';
-    const cd = `cd ${shq(app.dir)} && ${bin} compose`;
-    out.push(['로그', `${cd} logs -f --tail 100`]);
-    out.push(['재시작', `${cd} restart`]);
-    out.push(['목록', `${cd} ps`]);
-  }
-  out.push(['설정 파일', (app.files || []).join(' ')]);
-  return out;
-}
-
 function commandRow([label, cmd]) {
   const copy = el('button', { class: 'icon-btn', title: '복사', 'aria-label': '복사' }, [icon('copy', 15)]);
   copy.addEventListener('click', async () => {
@@ -263,7 +228,8 @@ function backupRow(node, app, j) {
   const when = j.last_success ? `마지막 성공 ${fmtAgo(now - j.last_success)}` : '아직 안 됨';
   const st = j.running ? ['백업 중', ''] : j.last_ok === false ? ['실패', 'sev-crit'] : !j.enabled ? ['꺼짐', 'sev-warn'] : ['켜짐', ''];
   return el('li', {}, [el('div', { class: 'li-row' }, [
-    el('div', {}, [el('a', { href: '/backups', 'data-no-i18n': '', text: j.name }), el('div', { class: 'meta', text: when })]),
+    el('div', {}, [canManage() ? el('a', { href: '/backups', 'data-no-i18n': '', text: j.name }) : el('span', { 'data-no-i18n': '', text: j.name }),
+      el('div', { class: 'meta', text: when })]),
     el('span', { class: `tag ${st[1]}`, text: st[0] })])]);
 }
 
@@ -282,6 +248,7 @@ function renderAppView(sel) {
     $('app-name').textContent = sel.label;
     $('app-meta').textContent = window.t('이 앱을 찾지 못했습니다. 지웠거나 아직 찾기 전입니다.');
     for (const id of ['app-state', 'app-addresses', 'app-secrets', 'app-backups', 'app-commands']) $(id).replaceChildren();
+    $('app-logs').hidden = $('app-restart').hidden = true;
     return;
   }
   document.title = `Douve ${app.name}`;
@@ -289,11 +256,17 @@ function renderAppView(sel) {
   const kind = app.kind === 'quadlet' ? 'Podman Quadlet' : app.engine === 'podman' ? 'podman compose' : 'docker compose';
   $('app-meta').replaceChildren(...[node.name, app.owner ? `${window.t('계정')} ${app.owner}` : '', kind, node.connected ? '' : window.t('접속 끊김')]
     .filter(Boolean).flatMap((x, i) => (i ? [' · ', el('span', { 'data-no-i18n': '', text: x })] : [el('span', { 'data-no-i18n': '', text: x })])));
-  // 상태
+  // 상태 (최근 로그·다시 시작: 패스키 승인)
+  for (const [id, fn] of [['app-logs', showAppLogs], ['app-restart', restartApp]]) {
+    const b = $(id);
+    b.hidden = false;
+    b.disabled = !node.connected;
+    b.onclick = () => fn(node, app, b);
+  }
   const cs = app.containers || [];
   $('app-state').replaceChildren(el('div', { class: 'row tags start' }, [runState(app), backupTag(node, app)]),
     cs.length ? el('ul', { class: 'list' }, cs.map(containerRow))
-      : el('div', { class: 'meta', text: !app.total ? (app.kind === 'quadlet' ? '멈춰 있습니다. 아래 "배포해서 시작"이나 터미널의 다시 시작으로 띄웁니다.' : '컨테이너가 없습니다.')
+      : el('div', { class: 'meta', text: !app.total ? (app.kind === 'quadlet' ? '멈춰 있습니다. 위의 다시 시작 버튼이나 아래 "배포해서 시작"으로 띄웁니다.' : '컨테이너가 없습니다.')
         : '컨테이너 정보를 아직 받지 못했습니다 (서버 접속을 기다리는 중).' }));
   // 서비스 (그 앱의 포트로 연결된 것)
   const ads = app.addresses || [];
@@ -305,13 +278,15 @@ function renderAppView(sel) {
   const add = $('app-add-address');
   add.hidden = !port;
   add.href = port ? `/services#new=${node.id}:${port}` : '#';
-  // 비밀값
-  $('app-secrets').replaceChildren(...secretsBody(node, app));
+  // 비밀값 (관리자만)
+  $('app-secrets-section').hidden = !canManage();
+  $('app-secrets').replaceChildren(...(canManage() ? secretsBody(node, app) : []));
   // 백업
   const jobs = app.backups || [];
   $('app-backups').replaceChildren(jobs.length ? el('ul', { class: 'list' }, jobs.map((j) => backupRow(node, app, j)))
-    : el('div', { class: 'meta', text: '백업 작업이 없습니다. + 로 이 앱의 볼륨·폴더를 백업합니다.' }));
+    : el('div', { class: 'meta', text: canManage() ? '백업 작업이 없습니다. + 로 이 앱의 볼륨·폴더를 백업합니다.' : '백업 작업이 없습니다.' }));
   $('app-add-backup').href = `/backups#new=${node.id}:${encodeURIComponent(appLabel(app))}`;
+  $('app-add-backup').hidden = !canManage();
   // 서버에서 직접
   $('app-terminal').href = `/terminal?node=${node.id}`;
   $('app-commands').replaceChildren(el('ul', { class: 'list' }, appCommands(app).filter(([, c]) => c).map(commandRow)));
@@ -353,6 +328,45 @@ async function deployApp(node, app, btn) {
   } catch (e) { show(actionError(e)); }
   btn.disabled = false;
   loadApps().catch(() => {});
+}
+
+async function restartApp(node, app, btn) {
+  const what = app.kind === 'quadlet' ? window.t('systemd 유닛을 다시 시작합니다 (systemctl restart).')
+    : window.t('compose restart로 컨테이너를 다시 시작합니다. 설정·보관함 값은 지난 배포 그대로입니다.');
+  if (!confirm(`${node.name} / ${appLabel(app)}\n\n${what}\n\n${window.t('패스키로 승인하면 서버가 서명을 확인한 뒤 실행합니다.')}`)) return;
+  btn.disabled = true;
+  show('다시 시작하는 중…', 'ok');
+  try {
+    const st = await appAction({ node_id: node.id, op: 'restart', ...appTarget(app) });
+    if (st.ok) show('다시 시작했습니다.', 'ok');
+    else show(`다시 시작하지 못했습니다: ${st.error}`);
+  } catch (e) { show(actionError(e)); }
+  btn.disabled = false;
+  loadApps().catch(() => {});
+}
+
+// 최근 로그: 승인할 때마다 한 번 가져온다 (실시간 따라가기 없음). Hub는 결과를 한 번만 내주고 지운다.
+async function showAppLogs(node, app, btn) {
+  btn.disabled = true;
+  show('로그를 가져오는 중… 패스키로 승인하세요.', 'ok');
+  try {
+    const st = await appAction({ node_id: node.id, op: 'logs', ...appTarget(app) });
+    if (!st.ok) throw new Error(st.error || '로그를 받지 못했습니다');
+    const r = st.result || {};
+    $('logs-title').textContent = `${node.name} · ${appLabel(app)}`;
+    $('logs-meta').textContent = [window.t(app.kind === 'quadlet' ? '최근 200줄 (journal)' : '서비스마다 최근 200줄'),
+      r.truncated ? window.t('길어서 앞부분은 잘랐습니다') : '', window.t('다시 보려면 다시 승인합니다')].filter(Boolean).join(' · ');
+    $('logs-output').textContent = r.output || window.t('(로그가 없습니다)');
+    $('logs-dialog').showModal();
+    $('logs-output').scrollTop = $('logs-output').scrollHeight;
+    show('', 'ok');
+  } catch (e) { show(actionError(e)); }
+  btn.disabled = false;
+}
+
+function closeLogs() {
+  $('logs-output').textContent = '';
+  if ($('logs-dialog').open) $('logs-dialog').close();
 }
 
 let revealTimer = 0;
@@ -406,19 +420,64 @@ function syncSuggestions() {
   const chips = $('secret-suggest-chips');
   chips.replaceChildren(...(($('secret-name').readOnly ? [] : sug).map((x) => {
     const c = el('button', { type: 'button', class: 'chip', 'data-no-i18n': '', text: x.name, title: window.t(x.why) });
-    c.addEventListener('click', () => { $('secret-name').value = x.name; syncUsage(); $('secret-value').focus(); });
+    c.addEventListener('click', () => { $('secret-name').value = x.name; syncUsage(); secretWhere(); $('secret-value').focus(); });
     return c;
   })));
   chips.hidden = !chips.children.length;
+  secretWhere();
+}
+
+// 값 넣는 창 아래 한 줄: 고른 서버에서 이 이름이 어떤 상태인지 (다른 서버에 넣는 실수를 막는다)
+function secretWhere() {
+  const box = $('secret-where');
+  const name = $('secret-name').value.trim();
+  const node = appsState.nodes.find((n) => String(n.id) === $('secret-node').value);
+  const editing = $('secret-node').dataset.editing === '1';
+  const apps = (list) => el('span', { 'data-no-i18n': '', text: list.join(', ') });
+  let parts = [];
+  if (!node) parts = [el('span', { text: '서버를 고르세요.' })];
+  else if (name && !editing) {
+    const have = (node.secrets || []).find((x) => x.name === name);
+    const waiting = (node.missing_by || {})[name];
+    if (have) {
+      parts = [el('span', { class: 'tag sev-warn', text: '이미 있는 값' }), ' ', el('span', { text: '저장하면 지금 값을 바꿉니다.' })];
+      if (have.used_by.length) parts.push(' ', el('span', { text: '쓰는 앱:' }), ' ', apps(have.used_by));
+    } else if (waiting) {
+      parts = [el('span', { text: '이 서버에서 이 값을 기다리는 앱:' }), ' ', apps(waiting)];
+    } else {
+      // 이 서버의 앱은 안 쓰는데 다른 서버의 앱이 쓰는 이름
+      const elsewhere = appsState.nodes.filter((n) => n.id !== node.id && n.vault_pubkey &&
+        (((n.missing_by || {})[name]) || (n.secrets || []).some((x) => x.name === name && x.used_by.length)));
+      if (elsewhere.length) {
+        parts = [el('span', { class: 'tag sev-warn', text: '다른 서버' }), ' ',
+          el('span', { text: '이 서버의 앱은 이 이름을 쓰지 않습니다. 쓰는 서버:' }), ' ', apps(elsewhere.map((n) => n.name))];
+        if (!$('secret-node').disabled) {
+          for (const n of elsewhere.slice(0, 3)) {
+            const b = el('button', { type: 'button', class: 'small', text: '이 서버로 바꾸기' });
+            b.prepend(el('span', { 'data-no-i18n': '', text: `${n.name} · ` }));
+            b.addEventListener('click', () => { $('secret-node').value = String(n.id); syncSuggestions(); });
+            parts.push(' ', b);
+          }
+        }
+      } else parts = [el('span', { text: '아직 이 이름을 쓰는 앱이 없습니다.' })];
+    }
+  }
+  box.replaceChildren(...parts);
+  box.hidden = !parts.length;
 }
 
 function openSecretDialog(nodeId, s, presetName, presetKey) {
   const nodes = appsState.nodes.filter((n) => n.vault_pubkey);
   if (!nodes.length) return show('보관함을 쓸 수 있는 서버가 없습니다 (Agent가 root로 돌고 docker나 podman이 있어야 합니다).');
   if (!vaultSupported()) return show('이 브라우저는 보관함 암호화(X25519)를 지원하지 않습니다.');
-  $('secret-node').replaceChildren(...nodes.map((n) => el('option', { value: String(n.id), 'data-no-i18n': '', text: n.name })));
-  $('secret-node').value = String(nodeId || nodes[0].id);
-  $('secret-node').disabled = !!s;
+  const opts = nodes.map((n) => el('option', { value: String(n.id), 'data-no-i18n': '', text: n.name }));
+  // 서버가 여럿인데 어디서 열었는지 모르면(위쪽 "값 추가") 미리 고르지 않는다 — 첫 서버에 넣는 실수
+  if (!nodeId && nodes.length > 1) opts.unshift(el('option', { value: '', text: '서버를 고르세요' }));
+  $('secret-node').replaceChildren(...opts);
+  $('secret-node').value = nodeId ? String(nodeId) : nodes.length > 1 ? '' : String(nodes[0].id);
+  // 앱 카드·서버 줄·값 바꾸기에서 열면 그 서버로 고정
+  $('secret-node').disabled = !!nodeId;
+  $('secret-node').dataset.editing = s ? '1' : '';
   $('secret-name').value = s ? s.name : presetName || '';
   $('secret-name').readOnly = !!s || !!presetName;
   $('secret-value').value = '';
@@ -427,6 +486,7 @@ function openSecretDialog(nodeId, s, presetName, presetKey) {
   usageForKey = presetKey || '';
   syncSuggestions();
   syncUsage();
+  secretWhere();
   $('secret-dialog').showModal();
   (s || presetName ? $('secret-value') : $('secret-name')).focus();
 }
@@ -436,14 +496,15 @@ async function saveSecret(ev) {
   const node = appsState.nodes.find((n) => String(n.id) === $('secret-node').value);
   const name = $('secret-name').value.trim();
   const value = $('secret-value').value;
-  if (!node || !name || !value) return;
+  if (!node) { secretWhere(); $('secret-node').focus(); return; }
+  if (!name || !value) return;
   $('secret-save').disabled = true;
   try {
     const box = await vaultSeal(node.vault_pubkey, te.encode(value), secretAad(node.id, name));
     await withReauth(() => api('/api/vault/put', { node_id: node.id, name, box, pubkey: node.vault_pubkey, note: $('secret-note').value.trim() }));
     $('secret-value').value = '';
     $('secret-dialog').close();
-    show(`저장했습니다: ${name} — 이 값을 쓰는 앱은 "다시 배포"해야 바뀝니다.`, 'ok');
+    show(`저장했습니다: ${node.name} · ${name} — 이 값을 쓰는 앱은 "다시 배포"해야 바뀝니다.`, 'ok');
     loadApps().catch(() => {});
   } catch (e) { show(e.name ? friendlyWebAuthnError(e) : e.message); }
   $('secret-save').disabled = false;
@@ -517,6 +578,7 @@ async function copySecret(node, s, btn) {
 async function loadApps() {
   appsState = await api('/api/compose');
   const sel = selectedApp();
+  $('add-secret').hidden = $('vault-section').hidden = !canManage();
   $('list-view').hidden = !!sel;
   $('app-view').hidden = !sel;
   if (sel) { renderAppView(sel); return; }
@@ -529,11 +591,12 @@ async function loadApps() {
   const parts = [apps ? `앱 ${apps}개` : 'compose 앱을 찾지 못했습니다 (docker·podman)'];
   if (plain) parts.push(`평문 비밀값 ${plain}개`);
   if (missing) parts.push(`비어 있는 값 ${missing}개`);
-  if (apps && !plain && !missing) parts.push('모두 보관함에 있음 ✓');
+  if (apps && !plain && !missing && canManage()) parts.push('모두 보관함에 있음 ✓');
   $('summary').textContent = parts.join(' · ');
   $('apps').replaceChildren(...nodes.filter((n) => n.apps.length).map((n) => {
     const again = el('button', { class: 'small', text: '다시 찾기' });
     again.disabled = !n.connected;
+    again.hidden = !canManage();
     again.addEventListener('click', async () => {
       try { await api('/api/compose/scan', { node_id: n.id }); show('찾기를 요청했습니다.', 'ok'); setTimeout(() => loadApps().catch(() => {}), 4000); } catch (e) { show(e.message); }
     });
@@ -563,11 +626,18 @@ function initApps() {
   $('app-add-address').append(icon('plus', 16));
   $('app-add-backup').append(icon('plus', 16));
   $('app-terminal').append(icon('terminal', 16));
+  $('app-logs').append(icon('file-text', 16));
+  $('app-restart').append(icon('rotate-cw', 16));
+  $('logs-close').addEventListener('click', closeLogs);
+  $('logs-dialog').addEventListener('close', () => { $('logs-output').textContent = ''; });
+  $('logs-copy').addEventListener('click', async () => {
+    try { await navigator.clipboard.writeText($('logs-output').textContent); show('복사했습니다.', 'ok'); } catch (_) { /* 직접 선택 */ }
+  });
   $('open-help').addEventListener('click', () => $('help-dialog').showModal());
   $('help-close').addEventListener('click', () => $('help-dialog').close());
   $('secret-form').addEventListener('submit', saveSecret);
   $('secret-cancel').addEventListener('click', () => { $('secret-value').value = ''; $('secret-dialog').close(); });
-  $('secret-name').addEventListener('input', syncUsage);
+  $('secret-name').addEventListener('input', () => { syncUsage(); secretWhere(); });
   $('secret-node').addEventListener('change', syncSuggestions);
   $('secret-generate').addEventListener('click', () => { $('secret-value').value = randomValue(); });
   for (const id of ['secret-usage', 'secret-usage-embed'])

@@ -4,12 +4,15 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"strings"
 	"sync"
+	"time"
 
 	"github.com/coder/websocket"
 
 	"github.com/5sick/douve/internal/actions"
 	"github.com/5sick/douve/internal/hub/store"
+	"github.com/5sick/douve/internal/proto"
 	"github.com/5sick/douve/internal/termauth"
 )
 
@@ -25,11 +28,116 @@ import (
 
 const maxFile = 100 << 20 // Agent files.MaxSize와 같다
 
+// 내려받기 흐름 제어: Agent는 Hub가 브라우저에 보낸 양보다 fileWindow바이트 넘게 앞서지 않고, Hub는 fileWindowEvery마다
+// 보낸 양을 알린다. 브라우저 쓰기는 전송마다 따로(writer) 하므로 느린 브라우저가 Agent 연결 전체(같은 서버의 터미널 등)를
+// 막지 않는다. 예전 Agent는 흐름 제어 없이 다 보내므로 줄(fileQueue)에 쌓인다 (100MB 파일 → 256KB 조각 약 540개).
+//
+// 올리기 흐름 제어: Hub는 Agent가 받았다고 알린 양(file_ack)보다 4×fileUpAck 넘게 앞서 보내지 않는다 (나머지는 브라우저
+// 쪽에서 기다린다). Agent 연결은 터미널·다른 전송과 함께 쓰므로, 그 연결에 쌓인 전송 양이 곧 느린 링크에서 터미널 입력·
+// 출력이 기다리는 시간이다 (2MB/s 링크에서 4MB면 2초). 두 창을 작게 둔다. 예전 Agent는 ack_every를 몰라 1MB마다 알리므로
+// 올리기는 예전처럼 제한 없이 보낸다.
+const (
+	fileWindow      = 512 << 10
+	fileWindowEvery = 128 << 10
+	fileUpAck       = 128 << 10
+	fileQueue       = 1024
+)
+
+type fileOut struct {
+	b   []byte
+	raw int64 // 내려받기 조각의 원래 크기
+}
+
 type fileSession struct {
 	sid, op, user, path, nodeName, ip string
 	nodeID, userID, size              int64
 	browser                           *websocket.Conn
 	done                              bool // fileRelay.mu로 보호
+
+	outMu     sync.Mutex
+	out       chan fileOut // 브라우저로 갈 메시지 (writer가 차례로 쓴다)
+	outClosed bool
+	wdone     chan struct{} // writer 끝
+
+	upMu     sync.Mutex // 올리기 흐름 제어
+	upCond   *sync.Cond
+	upSent   int64 // Agent에 넘긴 양
+	upAcked  int64 // Agent가 받았다고 알린 양
+	upWindow int64 // 0이면 제한 없음 (예전 Agent)
+	upStop   bool
+}
+
+// upWait는 Agent에 넘긴 양이 창 안에 들 때까지 기다린 뒤 n을 더한다 (브라우저를 읽는 고루틴에서만 부른다).
+func (fs *fileSession) upWait(n int64) {
+	fs.upMu.Lock()
+	for fs.upWindow > 0 && fs.upSent-fs.upAcked >= fs.upWindow && !fs.upStop {
+		fs.upCond.Wait()
+	}
+	fs.upSent += n
+	fs.upMu.Unlock()
+}
+
+func (fs *fileSession) upUpdate(f func()) {
+	fs.upMu.Lock()
+	f()
+	fs.upMu.Unlock()
+	fs.upCond.Broadcast()
+}
+
+// send는 브라우저로 갈 메시지를 줄에 넣는다 (Agent 메시지를 읽는 쪽이 브라우저를 기다리지 않게).
+func (fs *fileSession) send(v any, raw int64) {
+	b, _ := json.Marshal(v)
+	fs.outMu.Lock()
+	defer fs.outMu.Unlock()
+	if !fs.outClosed {
+		fs.out <- fileOut{b, raw}
+	}
+}
+
+// closeOut: 마지막 메시지 뒤. writer가 다 쓰고 브라우저 연결을 닫는다.
+func (fs *fileSession) closeOut() {
+	fs.outMu.Lock()
+	if !fs.outClosed {
+		fs.outClosed = true
+		close(fs.out)
+	}
+	fs.outMu.Unlock()
+}
+
+// writer는 줄의 메시지를 브라우저에 쓰고, 내려받기면 쓴 양을 Agent에 알린다. 브라우저가 끊기면 나머지는 버린다.
+func (s *Server) fileWriter(fs *fileSession) {
+	broken := false
+	var written, told int64
+	for m := range fs.out {
+		if broken {
+			continue
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		err := fs.browser.Write(ctx, websocket.MessageText, m.b)
+		cancel()
+		if err != nil {
+			broken = true
+			continue
+		}
+		if m.raw > 0 {
+			written += m.raw
+			if written-told >= fileWindowEvery {
+				told = written
+				s.sendAgent(fs.nodeID, proto.File{Type: proto.FileWindow, SID: fs.sid, Bytes: written})
+			}
+		}
+	}
+	fs.browser.Close(websocket.StatusNormalClosure, "done")
+	close(fs.wdone)
+}
+
+// b64Len: base64 문자열이 담은 원래 바이트 수
+func b64Len(d string) int64 {
+	n := int64(len(d)) / 4 * 3
+	for i := len(d) - 1; i >= 0 && i >= len(d)-2 && d[i] == '='; i-- {
+		n--
+	}
+	return n
 }
 
 type fileRelay struct {
@@ -60,16 +168,20 @@ func (s *Server) filesWS(w http.ResponseWriter, r *http.Request) {
 	}
 	defer c.CloseNow()
 	fs := &fileSession{sid: store.RandomToken(12), op: t.Op, user: t.User, path: t.Path, size: t.Size, nodeID: t.NodeID,
-		nodeName: t.NodeName, userID: sess.UserID, ip: s.clientIP(r), browser: c}
+		nodeName: t.NodeName, userID: sess.UserID, ip: s.clientIP(r), browser: c, out: make(chan fileOut, fileQueue),
+		wdone: make(chan struct{})}
+	fs.upCond = sync.NewCond(&fs.upMu)
+	go s.fileWriter(fs)
 	s.files.mu.Lock()
 	s.files.sessions[fs.sid] = fs
 	s.files.mu.Unlock()
-	m := map[string]any{"type": "file_get", "sid": fs.sid, "user": fs.user, "path": fs.path, "auth": t.Auth}
+	m := proto.File{Type: proto.FileGet, SID: fs.sid, User: fs.user, Path: fs.path, Auth: t.Auth, Window: fileWindow}
 	if fs.op == "put" {
-		m["type"], m["size"], m["sha256"] = "file_put", fs.size, t.SHA256
+		m.Type, m.Window, m.Size, m.SHA256, m.AckEvery = proto.FilePut, 0, fs.size, t.SHA256, fileUpAck
 	}
 	if !s.sendAgent(fs.nodeID, m) {
 		s.finishFile(fs, map[string]any{"error": "서버가 Douve에 접속해 있지 않습니다"})
+		<-fs.wdone
 		return
 	}
 	for {
@@ -86,42 +198,54 @@ func (s *Server) filesWS(w http.ResponseWriter, r *http.Request) {
 		}
 		switch msg.str("t") {
 		case "chunk":
-			s.sendAgent(fs.nodeID, map[string]any{"type": "file_chunk", "sid": fs.sid, "data": msg.str("d")})
+			d := msg.str("d")
+			fs.upWait(b64Len(d))
+			s.sendAgent(fs.nodeID, proto.File{Type: proto.FileChunk, SID: fs.sid, Data: d})
 		case "end":
-			s.sendAgent(fs.nodeID, map[string]any{"type": "file_end", "sid": fs.sid})
+			s.sendAgent(fs.nodeID, proto.File{Type: proto.FileEnd, SID: fs.sid})
 		}
 	}
 	s.files.mu.Lock()
 	done := fs.done
 	s.files.mu.Unlock()
 	if !done {
-		s.sendAgent(fs.nodeID, map[string]any{"type": "file_cancel", "sid": fs.sid})
+		s.sendAgent(fs.nodeID, proto.File{Type: proto.FileCancel, SID: fs.sid})
 		s.finishFile(fs, map[string]any{"error": "브라우저 연결이 끊겼습니다"})
 	}
+	<-fs.wdone
 }
 
-func (s *Server) fileFromAgent(nodeID int64, msg obj, _ []byte) any {
+func (s *Server) fileFromAgent(nodeID int64, raw []byte) bool {
+	var m proto.File
+	if json.Unmarshal(raw, &m) != nil || !strings.HasPrefix(m.Type, "file_") {
+		return false
+	}
 	s.files.mu.Lock()
-	fs := s.files.sessions[msg.str("sid")]
+	fs := s.files.sessions[m.SID]
 	s.files.mu.Unlock()
 	if fs == nil || fs.nodeID != nodeID { // 다른 노드의 전송에 끼어들 수 없다
-		return nil
+		return true
 	}
-	switch msg.str("type") {
-	case "file_ready":
-		sendWS(fs.browser, map[string]string{"t": "ready"})
-	case "file_ack":
-		sendWS(fs.browser, map[string]any{"t": "ack", "n": msg.int("bytes")})
-	case "file_data":
-		if fs.op == "get" {
-			sendWS(fs.browser, map[string]string{"t": "data", "d": msg.str("data")})
+	switch m.Type {
+	case proto.FileReady:
+		if n := m.AckEvery; n > 0 { // 새 Agent: 그 간격으로 알려 주므로 창을 좁힌다
+			fs.upUpdate(func() { fs.upWindow = 4 * n })
 		}
-	case "file_done":
-		s.finishFile(fs, map[string]any{"size": msg.int("size"), "sha256": store.Clip(msg.str("sha256"), 64)})
-	case "file_error":
-		s.finishFile(fs, map[string]any{"error": store.Clip(msg.str("error"), 300)})
+		fs.send(map[string]string{"t": "ready"}, 0)
+	case proto.FileAck:
+		n := m.Bytes
+		fs.upUpdate(func() { fs.upAcked = max(fs.upAcked, n) })
+		fs.send(map[string]any{"t": "ack", "n": n}, 0)
+	case proto.FileData:
+		if fs.op == "get" {
+			fs.send(map[string]string{"t": "data", "d": m.Data}, max(b64Len(m.Data), 1))
+		}
+	case proto.FileDone:
+		s.finishFile(fs, map[string]any{"size": m.Size, "sha256": store.Clip(m.SHA256, 64)})
+	case proto.FileError:
+		s.finishFile(fs, map[string]any{"error": store.Clip(m.Error, 300)})
 	}
-	return nil
+	return true
 }
 
 func (s *Server) finishFile(fs *fileSession, result map[string]any) {
@@ -133,6 +257,7 @@ func (s *Server) finishFile(fs *fileSession, result map[string]any) {
 	fs.done = true
 	delete(s.files.sessions, fs.sid)
 	s.files.mu.Unlock()
+	fs.upUpdate(func() { fs.upStop = true })
 	why, failed := result["error"].(string)
 	detail := fs.nodeName + " " + fs.user + " " + fs.path
 	ev := "file_downloaded"
@@ -149,8 +274,8 @@ func (s *Server) finishFile(fs *fileSession, result map[string]any) {
 	if failed {
 		result["t"] = "error"
 	}
-	sendWS(fs.browser, result)
-	go fs.browser.Close(websocket.StatusNormalClosure, "done")
+	fs.send(result, 0)
+	fs.closeOut()
 }
 
 func (s *Server) fileNodeDisconnected(nodeID int64) {
@@ -168,7 +293,7 @@ func (s *Server) fileNodeDisconnected(nodeID int64) {
 }
 
 func (s *Server) fileRoutes() {
-	s.onAgent("file_", s.fileFromAgent)
+	s.onAgentTyped("file_", s.fileFromAgent)
 	s.onDisconnect = append(s.onDisconnect, s.fileNodeDisconnected)
 	s.mux.HandleFunc("GET /api/files/ws", s.filesWS)
 

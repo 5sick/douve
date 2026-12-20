@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/coder/websocket"
 
@@ -755,5 +756,41 @@ func TestAgentResourceAlert(t *testing.T) {
 		"agent": map[string]any{"rss": 1.0, "swap": -5.0, "fds": 3.0, "goroutines": 4.0, "edge_conns": 7.0}}, s.now())
 	if !ok || x.Agent == nil || x.Agent.Swap != 0 || x.Agent.FDs != 3 || x.Agent.EdgeConns != 7 {
 		t.Fatalf("파싱: %+v", x.Agent)
+	}
+}
+
+// 따로 도는 입구: 자원 알림은 Agent와 따로, 입구 문제(Agent 안으로 돌아감·되돌림 등)도 알린다.
+func TestEdgeAlerts(t *testing.T) {
+	s, _ := testServer(t)
+	run := func(e map[string]any) map[string]string {
+		x, ok := live.ParseSample(map[string]any{"cpu": 1.0, "mem": map[string]any{"used": 1, "total": 2},
+			"agent": map[string]any{"rss": float64(40 << 20), "fds": 20.0, "goroutines": 50.0, "edge": e}}, s.now())
+		if !ok {
+			t.Fatal("파싱 실패")
+		}
+		s.live.AddSample(1, x)
+		d := map[int64]cluster.Conditions{1: {Rules: map[string]string{}}}
+		s.agentAlerts(d)
+		return d[1].Rules
+	}
+	if r := run(map[string]any{"mode": "edge", "rss": float64(30 << 20), "fds": 40.0, "goroutines": 60.0}); len(r) != 0 {
+		t.Fatalf("평소 값으로 알림: %v", r)
+	}
+	// 입구 연결이 많은 것은 누수가 아니다
+	if r := run(map[string]any{"mode": "edge", "rss": float64(150 << 20), "fds": 2600.0, "goroutines": 5800.0, "conns": 1300.0}); len(r) != 0 {
+		t.Fatalf("입구 연결 1300개를 누수로 알림: %v", r)
+	}
+	r := run(map[string]any{"mode": "edge", "rss": float64(30 << 20), "fds": 20500.0, "goroutines": 60.0, "conns": 3.0})
+	if !strings.Contains(r["edge:resources"], "Douve 입구 자원 이상") || !strings.Contains(r["edge:resources"], "douve-edge") || r["agent:resources"] != "" {
+		t.Fatalf("입구 누수 알림: %v", r)
+	}
+	// Agent 안에서 도는 입구의 자원은 Agent 쪽 알림이 본다
+	if r := run(map[string]any{"mode": "agent", "fds": 20500.0}); r["edge:resources"] != "" {
+		t.Fatalf("Agent 안 입구를 따로 알림: %v", r)
+	}
+	long := strings.Repeat("가", 400)
+	r = run(map[string]any{"mode": "agent", "error": long})
+	if !strings.HasPrefix(r["edge:process"], "Douve 입구: 가") || !utf8.ValidString(r["edge:process"]) {
+		t.Fatalf("입구 문제 알림: %q", r["edge:process"])
 	}
 }

@@ -27,6 +27,7 @@ import (
 	"github.com/5sick/douve/internal/agent/i18n"
 	"github.com/5sick/douve/internal/agent/sockexec"
 	"github.com/5sick/douve/internal/agent/update"
+	"github.com/5sick/douve/internal/proto"
 	"github.com/5sick/douve/internal/termauth"
 	"github.com/5sick/douve/internal/vault"
 )
@@ -87,57 +88,45 @@ func (a *appRuntime) scan(ctx context.Context) {
 	a.mu.Lock()
 	out, err := a.helper(ctx, "scan", appHelperInput{NodeID: a.nodeID})
 	a.mu.Unlock()
-	msg := map[string]any{"type": "apps_report", "vault_pubkey": vault.PublicKey(a.key), "at": time.Now().Unix()}
+	msg := proto.AppReport{Type: proto.AppsReport, VaultPubkey: vault.PublicKey(a.key), At: time.Now().Unix()}
 	if err != nil {
-		msg["error"] = err.Error()
+		msg.Error = err.Error()
 	} else {
-		msg["apps"] = out
+		msg.Apps = out
 	}
 	_ = a.send(msg)
 }
 
 // handle은 Hub의 앱 메시지를 처리한다. 처리했으면 true.
 func (a *appRuntime) handle(ctx context.Context, typ string, raw []byte, trust *termauth.Store) bool {
-	var m struct {
-		RID     string             `json:"rid"`
-		Project string             `json:"project"`
-		Owner   string             `json:"owner"`
-		Keys    []string           `json:"keys"`
-		Boxes   map[string]string  `json:"boxes"`
-		Name    string             `json:"name"`
-		Box     string             `json:"box"`
-		EPK     string             `json:"epk"`
-		To      string             `json:"to"`
-		Pairs   [][2]string        `json:"pairs"`
-		Auth    *termauth.OpenAuth `json:"auth"`
-	}
+	var m proto.App
 	switch typ {
-	case "apps_scan", "app_import", "app_deploy", "secret_reveal", "secret_copy":
+	case proto.AppsScan, proto.AppImport, proto.AppDeploy, proto.AppRestart, proto.AppLogs, proto.SecretReveal, proto.SecretCopy:
 	default:
 		return false
 	}
 	if json.Unmarshal(raw, &m) != nil {
 		return true
 	}
-	if typ == "apps_scan" {
+	if typ == proto.AppsScan {
 		go a.scan(ctx)
 		return true
 	}
 	go func() {
-		reply := map[string]any{"type": "app_done", "rid": m.RID, "op": typ, "project": m.Project, "owner": m.Owner, "name": m.Name}
+		reply := proto.AppDone{Type: proto.AppDoneMsg, RID: m.RID, Op: typ, Project: m.Project, Owner: m.Owner, Name: m.Name}
 		if a.key != nil {
-			reply["vault_pubkey"] = vault.PublicKey(a.key) // 앱 보고보다 먼저 도착해도 Hub가 기록할 수 있게
+			reply.VaultPubkey = vault.PublicKey(a.key) // 앱 보고보다 먼저 도착해도 Hub가 기록할 수 있게
 		}
 		var res json.RawMessage
 		err := a.run(ctx, typ, &m.Project, m.Owner, m.Keys, m.Boxes, m.Name, m.Box, m.EPK, m.Pairs, m.Auth, trust, &res)
-		reply["ok"] = err == nil
+		reply.OK = err == nil
 		if err != nil {
-			reply["error"] = err.Error()
+			reply.Error = err.Error()
 		} else {
-			reply["result"] = res
+			reply.Result = res
 		}
 		_ = a.send(reply)
-		if typ != "secret_reveal" {
+		if typ != "secret_reveal" && typ != "app_logs" {
 			a.scan(ctx) // 바뀐 상태를 바로 보고
 		}
 	}()
@@ -158,6 +147,10 @@ func (a *appRuntime) run(ctx context.Context, typ string, project *string, owner
 		action = importAction(actions.AppTarget(owner, *project))
 	case "app_deploy":
 		action = deployAction(actions.AppTarget(owner, *project))
+	case "app_restart":
+		action = actions.Restart(actions.AppTarget(owner, *project))
+	case "app_logs":
+		action = actions.Logs(actions.AppTarget(owner, *project))
 	case "secret_reveal":
 		if !apps.ValidName(name) {
 			return errors.New("잘못된 이름")
@@ -284,11 +277,11 @@ func (a *appRuntime) helper(ctx context.Context, op string, in appHelperInput) (
 	return r.Result, nil
 }
 
-// runAppCommand: douve-agent app <scan|import|deploy> (root, 샌드박스 밖). 입력은 표준 입력 JSON,
+// runAppCommand: douve-agent app <scan|import|deploy|restart|logs> (root, 샌드박스 밖). 입력은 표준 입력 JSON,
 // 결과는 JSON 한 줄.
 func runAppCommand(args []string) error {
 	if len(args) != 1 {
-		return errors.New("사용: douve-agent app <scan|import|deploy>  (Agent가 내부적으로 부릅니다)")
+		return errors.New("사용: douve-agent app <scan|import|deploy|restart|logs>  (Agent가 내부적으로 부릅니다)")
 	}
 	input, err := readLimited(os.Stdin, 4<<20)
 	out := map[string]any{}
@@ -393,6 +386,26 @@ func appOp(ctx context.Context, op string, input []byte) (json.RawMessage, error
 			return nil, err
 		}
 		res, err := apps.Import(ctx, execRunner, p, in.NodeID, k.PublicKey(), in.Keys)
+		if err != nil {
+			return nil, err
+		}
+		return json.Marshal(res)
+	case "restart":
+		p, err := apps.Find(projects, in.Project, in.Owner)
+		if err != nil {
+			return nil, err
+		}
+		res, err := apps.Restart(ctx, execRunner, p)
+		if err != nil {
+			return nil, err
+		}
+		return json.Marshal(res)
+	case "logs":
+		p, err := apps.Find(projects, in.Project, in.Owner)
+		if err != nil {
+			return nil, err
+		}
+		res, err := apps.Logs(ctx, execRunner, p)
 		if err != nil {
 			return nil, err
 		}

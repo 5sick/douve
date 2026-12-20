@@ -31,12 +31,24 @@ type certSource struct {
 	mu       sync.RWMutex
 	fallback []*tls.Certificate
 	files    []CertFiles
+	pems     []CertPEM // 파일 대신 내용으로 받은 대체 인증서 (따로 도는 입구: Agent가 읽어 넘겨준다)
 
 	pending sync.Map // host → time.Time (마지막 백그라운드 발급 시도)
 }
 
 func (c *certSource) loadFallback() {
 	var certs []*tls.Certificate
+	c.mu.RLock()
+	pems := c.pems
+	c.mu.RUnlock()
+	for i, p := range pems {
+		cert, err := tls.X509KeyPair(p.Cert, p.Key)
+		if err != nil {
+			c.log.Warn("넘겨받은 대체 인증서를 읽을 수 없음", "n", i, "err", err)
+			continue
+		}
+		certs = append(certs, &cert)
+	}
 	for _, f := range c.files {
 		cert, err := tls.LoadX509KeyPair(f.Cert, f.Key)
 		if err != nil {
@@ -129,6 +141,24 @@ type Manager struct {
 	conns atomic.Int64 // 열린 HTTP(S) 연결 (웹소켓으로 바뀐 것은 Handler.upgraded가 센다)
 }
 
+// Upgraded는 열려 있는 웹소켓 등 전환된 연결 수다 (입구를 다시 시작하면 끊기는 연결).
+func (m *Manager) Upgraded() int { return int(m.handler.upgraded.Load()) }
+
+// SetFallbackPEM은 파일 대신 내용으로 받은 대체 인증서를 바꾼다 (다시 시작 없이 바로 적용).
+func (m *Manager) SetFallbackPEM(pems []CertPEM) {
+	m.certs.mu.Lock()
+	m.certs.pems = pems
+	m.certs.mu.Unlock()
+	m.certs.loadFallback()
+}
+
+// Listening은 입구 포트를 잡고 있는지다.
+func (m *Manager) Listening() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.servers) > 0
+}
+
 // Conns는 입구로 열려 있는 사용자 연결 수다 (보통 HTTP 연결 + 웹소켓 등 전환된 연결).
 func (m *Manager) Conns() int {
 	return int(m.conns.Load() + m.handler.upgraded.Load())
@@ -151,7 +181,7 @@ func NewManager(cfg *Config, stateDir string, log *slog.Logger) *Manager {
 		log:       log,
 		tlsLog:    newTLSLog(log),
 	}
-	m.certs = &certSource{log: log, files: cfg.FallbackCerts}
+	m.certs = &certSource{log: log, files: cfg.FallbackCerts, pems: cfg.FallbackPEM}
 	if cfg.acmeEnabled() && !cfg.ServePlain {
 		m.certs.acme = &autocert.Manager{
 			Prompt: autocert.AcceptTOS,

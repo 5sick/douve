@@ -7,8 +7,6 @@ package install
 import (
 	"bufio"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -26,7 +24,7 @@ import (
 	"github.com/5sick/douve/internal/agent/i18n"
 	"github.com/5sick/douve/internal/agent/portmap"
 	"github.com/5sick/douve/internal/agent/update"
-	"github.com/5sick/douve/internal/sign"
+	"github.com/5sick/douve/internal/release"
 )
 
 // Options는 설치 선택이다. 비어 있는 값은 대화형으로 묻는다 (Yes면 추천값).
@@ -43,13 +41,14 @@ type Options struct {
 	TestPlain  bool   // 시험용: 입구를 :80 평문으로 (인증서 없이)
 }
 
-const DefaultRelease = "https://github.com/5sick/douve/releases/latest/download"
+const DefaultRelease = release.DefaultURL
 
 type Installer struct {
 	Opt           Options
 	cloud         string // 클라우드 업체 (방화벽 안내)
 	portForward   bool   // 공유기 포트 자동 열기를 켰는지
 	signedVersion string // 서명된 릴리스 버전
+	upgrade       bool   // 이미 Hub가 있다: 새로 설치하지 않고 douve-hub update로 갱신
 	In            *bufio.Reader
 	Out           io.Writer
 	arch          string
@@ -148,6 +147,9 @@ func (s *Installer) Run(ctx context.Context) error {
 	if err := s.preflight(); err != nil {
 		return err
 	}
+	if s.upgrade {
+		return s.update(ctx)
+	}
 	if err := s.decide(); err != nil {
 		return err
 	}
@@ -192,7 +194,7 @@ func (s *Installer) preflight() error {
 		return fmt.Errorf(i18n.T("지원하지 않는 CPU: %s"), runtime.GOARCH)
 	}
 	if _, err := os.Stat("/etc/douve/hub.json"); err == nil {
-		return errors.New(i18n.T("이미 Douve가 설치되어 있습니다 (/etc/douve/hub.json). 업그레이드는 웹 설정 또는 install-hub를 쓰세요"))
+		s.upgrade = true
 	}
 	return nil
 }
@@ -347,106 +349,73 @@ func (s *Installer) summary() {
 
 // ---------- 받기 ----------
 
-func (s *Installer) get(name string) (string, error) {
-	dst := filepath.Join(s.tmp, name)
-	if s.Opt.From != "" {
-		b, err := os.ReadFile(filepath.Join(s.Opt.From, name))
-		if err != nil {
-			return "", err
-		}
-		return dst, os.WriteFile(dst, b, 0o644)
-	}
-	base := s.Opt.Release
-	if base == "" {
-		base = DefaultRelease
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-	defer cancel()
-	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, base+"/"+name, nil)
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf(i18n.T("%s 받기 실패: HTTP %d"), name, resp.StatusCode)
-	}
-	f, err := os.Create(dst)
-	if err != nil {
-		return "", err
-	}
-	defer f.Close()
-	_, err = io.Copy(f, io.LimitReader(resp.Body, 128<<20))
-	return dst, err
-}
-
-func sha256File(p string) (string, error) {
-	f, err := os.Open(p)
-	if err != nil {
-		return "", err
-	}
-	defer f.Close()
-	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(h.Sum(nil)), nil
-}
-
+// fetch는 릴리스를 받아 서명·체크섬을 확인한다 (internal/release, Hub 갱신과 같은 코드).
 func (s *Installer) fetch(ctx context.Context) error {
-	sums, err := s.get("SHA256SUMS")
+	keys := update.TrustedKeys("")
+	if s.Opt.TrustedKey != "" {
+		ks, err := release.ReadKeys(s.Opt.TrustedKey)
+		if err != nil {
+			return err
+		}
+		keys = append(keys, ks...)
+	}
+	rel, err := release.Open(ctx, release.Options{From: s.Opt.From, URL: s.Opt.Release, Keys: keys, Dir: s.tmp, T: i18n.T})
 	if err != nil {
 		return err
 	}
-	b, _ := os.ReadFile(sums)
-	// 체크섬 목록은 서명으로 확인한다 (공식 릴리스 키, --trusted-key)
-	sigPath, err := s.get("SHA256SUMS.minisig")
-	if err != nil {
-		return fmt.Errorf(i18n.T("릴리스 서명(SHA256SUMS.minisig)을 받지 못했습니다: %w"), err)
-	}
-	sig, _ := os.ReadFile(sigPath)
-	keys := update.TrustedKeys("")
-	if s.Opt.TrustedKey != "" {
-		kb, err := os.ReadFile(s.Opt.TrustedKey)
-		if err != nil {
-			return err
-		}
-		k, err := sign.ParsePublicKey(string(kb))
-		if err != nil {
-			return err
-		}
-		keys = append(keys, k)
-	}
-	trusted, err := sign.Verify(keys, b, string(sig))
-	if err != nil {
-		return fmt.Errorf(i18n.T("릴리스 서명 확인 실패: %w"), err)
-	}
 	s.say("  %s ✓", "SHA256SUMS.minisig")
-	s.signedVersion = sign.CommentField(trusted, "version")
-	want := map[string]string{}
-	for _, line := range strings.Split(string(b), "\n") {
-		f := strings.Fields(line)
-		if len(f) == 2 {
-			want[strings.TrimPrefix(f[1], "*")] = f[0]
-		}
-	}
+	s.signedVersion = rel.Version
 	for _, name := range []string{"douve-hub-linux-" + s.arch, "douve-agent-linux-amd64", "douve-agent-linux-arm64", "VERSION"} {
-		p, err := s.get(name)
-		if err != nil {
+		if _, err := rel.Get(ctx, name); err != nil {
 			return err
 		}
-		if name == "VERSION" {
-			v, _ := os.ReadFile(p)
-			if strings.TrimSpace(string(v)) != s.signedVersion {
-				return fmt.Errorf(i18n.T("VERSION(%s)이 서명된 버전(%s)과 다릅니다"), strings.TrimSpace(string(v)), s.signedVersion)
-			}
-			continue
+		if name != "VERSION" {
+			s.say("  %s ✓", name)
 		}
-		got, _ := sha256File(p)
-		if want[name] == "" || got != want[name] {
-			return fmt.Errorf(i18n.T("%s 체크섬이 맞지 않습니다"), name)
+	}
+	return nil
+}
+
+// ---------- 이미 설치된 Hub 갱신 ----------
+
+// update는 이미 Hub가 있는 서버에서 설치 명령을 다시 돌렸을 때다: 받은 릴리스의 douve-hub로 `update`를 돌린다
+// (서명 확인·낮은 판 거절·DB 백업·되돌리기는 그 명령이 한다). 설정과 이 서버의 Agent는 건드리지 않는다 —
+// Agent는 새 Hub가 내려 주는 판으로 스스로 갱신한다.
+func (s *Installer) update(ctx context.Context) error {
+	s.say("이 서버에는 이미 Douve Hub가 있습니다 (/etc/douve/hub.json). 새로 설치하지 않고 최신 릴리스로 갱신합니다.")
+	if _, err := os.Stat("/usr/local/bin/douve-hub"); err != nil {
+		if _, err2 := os.Stat("/usr/bin/douve-hub"); err2 == nil {
+			return errors.New(i18n.T("패키지(.deb)로 설치한 Hub입니다. 릴리스의 새 .deb로 갱신하세요: sudo apt install ./douve-hub_<판>_<arch>.deb"))
 		}
-		s.say("  %s ✓", name)
+		return errors.New(i18n.T("/usr/local/bin/douve-hub가 없습니다. 설정(/etc/douve/hub.json)만 남아 있다면 지우고 다시 설치하세요"))
+	}
+	var err error
+	s.tmp, err = os.MkdirTemp("", "douve-install-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(s.tmp)
+	s.step(1, "프로그램 받기 (체크섬 확인)")
+	if err := s.fetch(ctx); err != nil {
+		return err
+	}
+	hub := filepath.Join(s.tmp, "douve-hub-linux-"+s.arch)
+	if err := os.Chmod(hub, 0o755); err != nil {
+		return err
+	}
+	s.step(2, "Hub 갱신 (douve-hub update)")
+	args := []string{"update", "--from", s.tmp}
+	if s.Opt.Yes {
+		args = append(args, "--yes")
+	}
+	if s.Opt.TrustedKey != "" {
+		args = append(args, "--trusted-key", s.Opt.TrustedKey)
+	}
+	cmd := exec.CommandContext(ctx, hub, args...)
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, s.Out, s.Out
+	cmd.Env = append(os.Environ(), "DOUVE_LANG="+i18n.Lang())
+	if err := cmd.Run(); err != nil {
+		return errors.New(i18n.T("Hub 갱신이 끝나지 않았습니다 (위 메시지 참고)"))
 	}
 	return nil
 }

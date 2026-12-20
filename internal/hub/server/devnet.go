@@ -8,6 +8,7 @@ import (
 
 	"github.com/5sick/douve/internal/hub/cluster"
 	"github.com/5sick/douve/internal/hub/store"
+	"github.com/5sick/douve/internal/proto"
 )
 
 // 내부 길(기기 WireGuard) API: 내 기기 등록·삭제, 설정(관리자), 입구로 보낼 설정 만들기.
@@ -141,7 +142,7 @@ func (s *Server) devnetStatus() map[string]any {
 }
 
 func (s *Server) devnetRoutes() {
-	s.onAgent("devnet_status", s.ingestDevnetStatus)
+	s.onAgent(proto.DevnetStatus, s.ingestDevnetStatus)
 
 	s.route("GET /api/devices", Login, 0, func(w http.ResponseWriter, r *req) {
 		admin := r.Access.Admin()

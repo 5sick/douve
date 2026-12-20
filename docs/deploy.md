@@ -38,6 +38,16 @@ port or the address devices connect to means registering devices again.
 
 ## Upgrades
 
+- **From a release:** `sudo douve-hub update` downloads the latest release, checks its signature with the
+  official release key (and `release_keys`, or `--trusted-key <file>` for your own builds), and refuses an
+  older version. It backs up the database to `/var/lib/douve/backups/pre-update-<version>-<time>.backup`, keeps
+  the previous version as `/usr/local/bin/douve-hub.prev` and `/usr/local/share/douve/agent.prev`, replaces
+  the Hub, the agent files and the systemd unit, and restarts the Hub. If the new version does not answer
+  within a minute, it puts the previous Hub, agent files, unit and database backup back and starts it again.
+  `--check` only tells you whether a newer version exists; `--from <folder>` uses release files you copied to a
+  server without internet (`douve-hub-linux-*`, `douve-agent-linux-*`, `SHA256SUMS`, `SHA256SUMS.minisig`,
+  `VERSION`). Running the install command again on a Hub server does the same. A Hub installed from the
+  `.deb` is upgraded with a newer `.deb`.
 - **From a source checkout:** `make upgrade` builds the Hub and agents, then runs
   `deploy/install-hub.sh`. It backs up the database to `/var/lib/douve/backups/`, keeps the previous
   version as `/usr/local/bin/douve-hub.prev` and `/usr/local/share/douve/agent.prev`, keeps the

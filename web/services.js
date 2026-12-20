@@ -11,10 +11,44 @@ function healthView(h) {
   ]);
 }
 
+// ---------- 점검 (인터넷·내 기기에서 앱까지 단계마다) ----------
+const DIAG_MARK = { ok: '✓', warn: '!', fail: '✗', skip: '–', info: '·' };
+const DIAG_LABEL = { ok: '문제 없음', warn: '확인할 것 있음', fail: '안 되는 곳 있음' };
+
+function diagView(r, open) {
+  const box = el('details', { class: `diag diag-${r.state}` }, [
+    el('summary', {}, [el('span', { class: `diag-mark ${r.state}`, text: DIAG_MARK[r.state] }),
+      ` 점검: ${DIAG_LABEL[r.state] || r.state} · ${fmtAgo(Date.now() / 1000 - r.at)}`]),
+    el('ul', { class: 'diag-steps' }, r.steps.map((st) => el('li', {}, [
+      el('span', { class: `diag-mark ${st.state}`, text: DIAG_MARK[st.state] || '·' }),
+      el('div', {}, [el('span', { text: st.text }),
+        ...(st.fix ? [el('div', { class: 'meta' }, ['할 일: ', el('span', { text: st.fix })])] : [])]),
+    ]))),
+  ]);
+  box.open = !!open;
+  return box;
+}
+
+async function runDiag(s, btn, slot) {
+  btn.disabled = true;
+  btn.textContent = '점검 중…';
+  try {
+    const r = await api('/api/services/diagnose', { id: s.id });
+    s.diag = r;
+    slot.replaceChildren(diagView(r, true));
+    renderSummary();
+  } catch (e) { show(e.message); }
+  btn.disabled = false;
+  btn.textContent = '점검';
+}
+
 function serviceRow(s) {
   const auth = s.auth === 'public' ? '공개' : 'Douve 로그인';
   const edit = el('button', { class: 'small', text: '수정' });
   const del = el('button', { class: 'small danger', text: '삭제' });
+  const check = el('button', { class: 'small', text: '점검', title: 'DNS·포트·인증서·앱 응답을 차례로 확인합니다' });
+  const diagSlot = el('div', {}, s.diag ? [diagView(s.diag, false)] : []);
+  check.addEventListener('click', () => runDiag(s, check, diagSlot));
   edit.addEventListener('click', () => openServiceDialog(s));
   del.addEventListener('click', async () => {
     if (!confirm(`'${s.name}' (${s.host})를 삭제할까요?\n입구에서 이 도메인으로 들어오는 접속이 끊깁니다.`)) return;
@@ -29,7 +63,7 @@ function serviceRow(s) {
       el('div', { class: 'svc-head' }, [tileIcon({ name: s.name, icon_url: s.icon_url }), el('div', {}, [
         el('strong', { text: s.name }), el('div', {}, [el('a', { href: `https://${s.host}${s.path_prefix !== '/' ? s.path_prefix : ''}`, target: '_blank', rel: 'noopener', text: `${s.host}${s.path_prefix !== '/' ? s.path_prefix : ''}` })]),
       ])]),
-      el('div', { class: 'row' }, [edit, del]),
+      el('div', { class: 'row' }, [check, edit, del]),
     ]),
     el('div', { class: 'meta' }, [
       s.kind === 'redirect' ? `리다이렉트 → ${s.redirect_to} · `
@@ -39,7 +73,26 @@ function serviceRow(s) {
       s.public_paths.length ? ` 예외: ${s.public_paths.join(', ')}` : '',
     ]),
     el('div', { class: 'meta' }, [healthView(s.health)]),
+    diagSlot,
   ]);
+}
+
+// 맨 위 요약: 누가 들어오나(누구나 / Douve 로그인 / 내 기기만)와 문제 수
+function renderSummary() {
+  const d = svcState.data;
+  const sv = d.services;
+  const open = sv.filter((s) => s.external && s.auth === 'public').length;
+  const login = sv.filter((s) => s.external && s.auth !== 'public').length;
+  const mine = sv.filter((s) => !s.external).length;
+  const down = sv.filter((s) => s.health && !s.health.ok).length;
+  const bad = sv.filter((s) => s.diag && s.diag.state !== 'ok').length;
+  const parts = [`서비스 ${sv.length}개`];
+  if (sv.length) {
+    parts.push(`인터넷에서 누구나 ${open}개`, `Douve 로그인 ${login}개`, `내 기기에서만 ${mine}개`);
+  }
+  if (down) parts.push(`응답 없음 ${down}개`);
+  if (bad) parts.push(`점검에서 문제 ${bad}개`);
+  $('summary').textContent = parts.join(' · ');
 }
 
 function renderServices() {
@@ -54,8 +107,7 @@ async function loadServices() {
   const d = await api('/api/services');
   svcState.data = d;
   renderServices();
-  const down = d.services.filter((s) => s.health && !s.health.ok).length;
-  $('summary').textContent = `서비스 ${d.services.length}개${down ? ` · 응답 없음 ${down}개` : ''}`;
+  renderSummary();
   const banner = $('edge-banner');
   if (!d.edges.length) {
     banner.replaceChildren(el('strong', { text: '입구(edge) 서버가 없습니다.' }),

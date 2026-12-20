@@ -76,6 +76,8 @@ secret) [ "\$2" = create ] && [ "\$3" = --replace ] && [ "\$5" = - ] && cat > "$
 inspect) echo '[{"Type":"volume","Name":"blog_data","Source":"'"\$VOL"'","Destination":"/data"}]'; exit 0;;
 esac
 last=""; for a in "\$@"; do last="\$a"; done
+[ "\$1" = compose ] && [ "\$last" = restart ] && { echo "Container blog-db-1 Restarted"; exit 0; }
+[ "\$1" = compose ] && for a in "\$@"; do [ "\$a" = logs ] && { echo "db-1  | 2026-12-13T00:00:00Z blog-log-line"; exit 0; }; done
 if [ "\$last" = "-d" ]; then
   prev=""; for a in "\$@"; do [ "\$prev" = "-f" ] && case "\$a" in */override-*.json) echo "\$a" > "$DIR/up.override"; cp "\$a" "$DIR/up.json"; stat -c '%U %a' "\$a" > "$DIR/up.stat";; esac; prev="\$a"; done
   echo "Container blog-db-1 Started"; exit 0
@@ -92,6 +94,12 @@ case "\$*" in "--user show -p SourcePath --value web.service") echo "$Q/web.cont
 exit 0
 SH
 chmod +x "$DIR/bin/systemctl"
+cat > "$DIR/bin/journalctl" <<SH
+#!/bin/sh
+echo "\$*" >> "$DIR/journalctl.calls"
+echo "2026-12-13T00:00:00+0000 host web[1]: web-log-line"
+SH
+chmod +x "$DIR/bin/journalctl"
 
 cat > "$DIR/hub.json" <<JSON
 {"public_url":"$BASE","cookie_domain":"localhost","database_path":"$DIR/hub.db",
@@ -192,6 +200,20 @@ case "$st" in *'"ok":true'*) ok "Quadlet 배포" ;; *) bad "Quadlet 배포 ($st)
 [ "$(cat "$DIR/secrets/douve-$ME.web.web_api_token" 2>/dev/null)" = tok-quadlet-abcdef123456 ] && grep -q -- "--user restart web.service" "$DIR/systemctl.calls" \
     && ok "배포: secret 갱신 → 유닛 다시 시작" || bad "배포 ($(cat "$DIR/systemctl.calls"))"
 grep -q tok-quadlet "$DIR/podman.calls" "$DIR/systemctl.calls" && bad "값이 명령줄에 남음" || ok "값은 명령줄에 없음"
+
+# 앱 다시 시작·최근 로그 (앱 페이지 버튼): 계정 앱은 그 계정으로, 계정 Quadlet 로그는 journal에서 계정·유닛으로 골라
+: > "$DIR/systemctl.calls"; : > "$DIR/podman.calls"
+st=$(action '{"node_id":1,"op":"restart","project":"web","owner":"'"$ME"'"}')
+case "$st" in *'"ok":true'*) grep -q -- "--user restart web.service" "$DIR/systemctl.calls" && ok "Quadlet 다시 시작 (systemctl --user restart)" || bad "Quadlet 다시 시작 명령 ($(cat "$DIR/systemctl.calls"))" ;; *) bad "Quadlet 다시 시작 ($st)";; esac
+st=$(action '{"node_id":1,"op":"restart","project":"blog","owner":"'"$ME"'"}')
+case "$st" in *'"ok":true'*) grep -q "^compose .* restart$" "$DIR/podman.calls" && ok "계정 compose 다시 시작 (podman compose restart)" || bad "compose 다시 시작 명령 ($(cat "$DIR/podman.calls"))" ;; *) bad "compose 다시 시작 ($st)";; esac
+st=$(action '{"node_id":1,"op":"logs","project":"web","owner":"'"$ME"'"}')
+case "$st" in *web-log-line*) ok "Quadlet 최근 로그" ;; *) bad "Quadlet 로그 ($st)";; esac
+grep -q "_UID=$MYUID _SYSTEMD_USER_UNIT=web.service + _UID=$MYUID USER_UNIT=web.service" "$DIR/journalctl.calls" && ok "journal에서 그 계정·유닛만" || bad "journalctl ($(cat "$DIR/journalctl.calls"))"
+st=$(action '{"node_id":1,"op":"logs","project":"blog","owner":"'"$ME"'"}')
+case "$st" in *blog-log-line*) ok "계정 compose 최근 로그" ;; *) bad "compose 로그 ($st)";; esac
+st=$(action '{"node_id":1,"op":"logs","project":"web"}')
+case "$st" in *'"ok":false'*) ok "계정 없이 요청하면 거부 (root 앱 서명은 계정 앱에 못 씀)" ;; *) bad "계정 없는 로그 ($st)";; esac
 
 # 백업: 계정 앱도 보고되고, 그 계정 컨테이너에서 podman cp로 가져온다
 for _ in $(seq 50); do [ -n "$(sqlite3 "$DIR/hub.db" "SELECT 1 FROM backup_reports WHERE node_id=1")" ] && break; sleep 0.2; done

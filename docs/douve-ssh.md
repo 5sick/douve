@@ -1,6 +1,6 @@
 # `douve ssh` 설계
 
-상태: 구현 (2026-11-15, S0~S4). root Agent 경로는 Ubuntu에서 확인. **SELinux 강제 모드 서버(Rocky 등)는 아직 지원하지 않는다** (12-11 node3 실기, 아래 S5).
+상태: 구현 (2026-11-15, S0~S4). root Agent 경로는 Ubuntu에서 확인. SELinux 강제 모드 서버(Rocky 등)는 127.0.0.1 임시 포트 방식으로 구현 (12-13, 아래 "S5 구현") — **node3 실기 확인 전**.
 사용자 결정: 브라우저로 승인, 필요할 때만 여는 일회성 터널.
 
 ## 쓰는 법
@@ -97,7 +97,8 @@ Hub가 내용을 보지 못하므로 웹 터미널 같은 **세션 녹화가 없
 - [x] S4. E2E `tests/e2e/ssh_flow.sh`(실제 ssh·sshd·브라우저 패스키: 로그인, 접속, 종료 코드, 호스트 키가 바뀌면 거부, 연결 끊기),
       Hub 단위 시험(남의 요청은 못 봄·못 엶, 승인 전에는 Agent에 아무것도 안 감), security.md
 
-- [ ] S5. SELinux 강제 모드 (12-11 node3 Rocky 9.8 실기). 지금은 Agent가 `ErrSELinux`로 분명히 거절한다 (전에는 이유 없는 EOF).
+- [ ] S5. SELinux 강제 모드 (12-11 node3 Rocky 9.8 실기). 12-13 구현 (아래 "S5 구현"), node3 실기 확인 남음.
+      12-11 판까지는 Agent가 분명한 오류로 거절했다 (전에는 이유 없는 EOF).
       알아낸 것:
       - 셸을 거쳐 `exec sshd`하면 sshd_t → 사전 인증 자식(sshd_net_t)이 통로에 쓰지 못해 키 교환에서 끊긴다.
         그래서 sshd를 유닛의 주 명령으로 바로 띄우고 설정·키는 `ExecStartPre`로 쓰도록 바꿨다 (Ubuntu에서도 그대로 동작 확인).
@@ -112,11 +113,69 @@ Hub가 내용을 보지 못하므로 웹 터미널 같은 **세션 녹화가 없
       → 12-13 사용자 결정: (가) 127.0.0.1 임시 포트로 한다.
 
 ## 남은 것
-- SELinux 강제 모드 지원 (S5). 맥·윈도우에서 CLI 실제 실행(빌드만 확인). `scp`·`rsync`는 `-o ProxyCommand`를 직접 써야 한다(감싸는 명령 없음).
+- SELinux 강제 모드 지원(S5)의 node3 실기 확인. 맥·윈도우에서 CLI 실제 실행(빌드만 확인). `scp`·`rsync`는 `-o ProxyCommand`를 직접 써야 한다(감싸는 명령 없음).
 - 승인 화면 속이기를 닫으려면 CLI가 직접 서명(FIDO2)해야 한다 — 아래 "못 막는 것".
+
+## S5 구현: 127.0.0.1 임시 포트 + nftables (12-13)
+
+사용자 결정 (가). 코드는 `internal/agent/sshgate/tcp.go`. SELinux가 강제 모드인 서버에서만 이 길을 쓰고, 다른 서버는 위의 `sshd -i` 그대로다.
+
+1. 패스키 서명 확인은 같다.
+2. Agent가 `127.0.0.1:6010~6019` 중 빈 포트를 고른다. SELinux 정책에서 sshd_t가 열 수 있는 포트는 ssh(22)·X11(6000~6020)·VNC뿐이라
+   X11 전달이 쓰는 범위를 쓴다.
+3. 일회용 유닛(`douve-ssh-<id>`, `Type=notify`)으로 sshd를 데몬(`-D`)으로 띄운다. 설정은 `-i`와 같고 `ListenAddress 127.0.0.1:<포트>`,
+   `MaxStartups 1`이 더해진다. sshd보다 먼저 `ExecStartPre`가 nftables 표 `inet douve_sshgate_<id>`를 건다:
+   ```
+   output: ip daddr 127.0.0.1 tcp dport <포트> socket cgroupv2 level 2 "system.slice/douve-agent.service" accept
+           ip daddr 127.0.0.1 tcp dport <포트> reject with tcp reset
+   input:  tcp dport <포트> iif != "lo" drop
+   ```
+   경로는 Agent의 `/proc/self/cgroup`에서 읽는다. 표는 유닛이 끝나면 `ExecStopPost`가 지운다.
+4. `Type=notify`라 systemd-run은 sshd가 포트를 연 뒤에 돌아온다. 그때 Agent가 TCP로 붙어 Hub 통로에 잇는다.
+   포트를 다른 프로세스가 먼저 잡고 있었으면 sshd가 실패하므로 남의 포트에 붙지 않는다(sshd는 SO_REUSEPORT를 쓰지 않는다).
+   실패하면 다른 포트로 모두 3번까지 해 본다.
+5. 접속이 끝나면 Agent가 유닛을 멈춘다. Agent가 죽어도 `RuntimeMaxSec`(임시 키 2분 + 인증 대기 30초) 뒤 유닛이 끝나고 표도 지워진다.
+   로그인한 세션은 `KillMode=process`라 리스너가 끝나도 이어진다 (배포판 sshd.service와 같은 방식).
+
+**제한을 못 걸면 열지 않는다** (12-13 사용자 결정). nft가 없거나, cgroup v2가 아니거나, Agent cgroup 경로가 이상하거나, 규칙이 걸리지
+않으면 sshd를 띄우지 않고 이유를 밝혀 거절한다 (nft가 없으면 nftables를 설치하라고 안내).
+
+**막는 것**: 리스너가 떠 있는 동안 그 포트에 붙는 다른 계정의 프로세스, 호스트 네트워크 컨테이너(rootful 포함), Agent 밖의 root 프로세스.
+**못 막는 것**: 그 서버의 root(규칙을 지울 수 있다), Agent 자신과 Agent cgroup 안의 자식 프로세스. 앞의 "막는 것과 못 막는 것"(Hub 장악)은 그대로다.
+
+확인한 것: 단위 시험(규칙·유닛 인자·실패 시 거절·포트 다시 고르기·통로 잇기). 규칙 자체는 클라우드 개발 환경의 커널 6.18·nftables 1.0.9에서
+네트워크·cgroup 이름 공간을 따로 만들어 걸어 봄 — 지정한 cgroup의 연결은 통과, 다른 cgroup·최상위의 연결은 거절, 표를 지우면 다시 붙음.
+확인 안 한 것: Rocky 9 커널(5.14)·SELinux에서 실제 접속, sshd_t가 6010~6019를 열 수 있는지, Rocky sshd의 systemd 알림 — 아래 절차.
+
+### node3 확인 절차 (사용자)
+```sh
+# 1. 이 판의 Agent로 올린 뒤 (설정 → 켜는 기능에서 douve ssh 켬)
+getenforce                      # Enforcing
+nft --version; rpm -q nftables  # 없으면 dnf install nftables
+cat /proc/$(systemctl show -p MainPID --value douve-agent)/cgroup   # 0::/system.slice/douve-agent.service
+
+# 2. 내 PC에서
+douve ssh <계정>@node3 -- 'id; echo ok'
+
+# 3. 접속해 있는 동안 node3에서 (리스너는 접속 뒤 최대 2분 30초 동안 떠 있다)
+douve ssh <계정>@node3          # 셸을 하나 열어 둔 채로
+sudo ss -ltnp | grep 127.0.0.1:601
+sudo nft list tables | grep douve_sshgate
+sudo -u nobody bash -c 'exec 3<>/dev/tcp/127.0.0.1/<포트>' ; echo $?   # 거절되어야 함 (Connection refused)
+
+# 4. 끝난 뒤
+sudo nft list tables | grep douve_sshgate   # 없어야 함
+systemctl list-units 'douve-ssh-*'          # 없어야 함
+sudo ausearch -m avc -ts recent | grep -i ssh   # 거부 기록이 있으면 알려 주기
+# 안 되면: journalctl -u 'douve-ssh-*' --since '10 min ago'
+```
+또는 node3에서 root 시험: `sudo DOUVE_SSHGATE_ROOT_TEST=<계정> /tmp/sshgate.test -test.run RootUnit -test.v`
+(빌드: `go test -c -o /tmp/sshgate.test ./internal/agent/sshgate`). Ubuntu에서 포트 방식만 보려면 `DOUVE_SSHGATE_TCP=1`을 더한다.
 
 ## 정할 것 (구현 전)
 
 - 파일 전송이 터치 한 번에 끝나야 할 만큼 잦다면 승인 범위(짧은 시간 동안 여러 접속)를 다시 논의한다.
 - 포트 전달을 켤 수 있게 할지.
-- 운영자 역할에 `douve ssh`를 허용할지 (터미널과 같은 서버별 권한으로 시작하는 것을 제안).
+- ~~운영자 역할에 `douve ssh`를 허용할지~~ → 12-13 사용자 결정: 허용, 터미널과 같은 서버별 권한. S0~S4 구현 때부터 이미 그렇게
+  동작한다(Hub는 `Access.Node`·허락된 로그인 계정으로 고르고, Agent는 그 서버가 허락된 운영자 키를 믿는다. 시험:
+  `TestSSHRequestBelongsToItsUser`의 운영자 토큰, termauth 운영자 키 시험).

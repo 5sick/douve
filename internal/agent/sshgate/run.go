@@ -36,16 +36,14 @@ func systemdQuote(s string) string {
 	return `"` + r.Replace(s) + `"`
 }
 
-// ErrSELinux: SELinux 강제 모드 서버(Rocky 등)에서는 아직 douve ssh를 열지 않는다.
-// Agent가 넘기는 표준 입출력 소켓(unconfined_service_t)을 sshd_t가 쓰지 못한다 — 표준 오류조차 못 써서
-// 클라이언트에는 이유 없는 EOF만 보인다 (12-11 node3 실기, dontaudit라 AVC 기록도 없음). 웹 터미널은 된다.
-var ErrSELinux = errors.New("SELinux가 강제 모드인 서버에서는 douve ssh를 아직 지원하지 않습니다. 웹 터미널을 쓰세요")
-
 // selinuxEnforcing은 SELinux가 강제 모드인지다.
 var selinuxEnforcing = func() bool {
 	b, err := os.ReadFile("/sys/fs/selinux/enforce")
 	return err == nil && strings.TrimSpace(string(b)) == "1"
 }
+
+// useTCP는 127.0.0.1 임시 포트 방식을 쓸지다: SELinux 강제 모드 서버만 (시험에서 바꾼다).
+var useTCP = func() bool { return selinuxEnforcing() }
 
 // sshdPath는 sshd 실행 파일이다 (Debian·Rocky는 /usr/sbin, Arch 등은 /usr/bin).
 var sshdPath = func() string {
@@ -57,9 +55,14 @@ var sshdPath = func() string {
 	return "/usr/sbin/sshd"
 }
 
-// Conn은 접속 한 번을 맡는 sshd -i 프로세스다. 표준 입출력이 SSH 통신이다.
+// Conn은 접속 한 번을 맡는 sshd 쪽 끝이다. 보통은 sshd -i 프로세스의 표준 입출력이고,
+// SELinux 강제 모드 서버에서는 127.0.0.1 임시 포트의 sshd에 붙은 TCP 연결이다 (tcp.go).
 type Conn struct {
-	cmd     *sockexec.Cmd
+	in      io.WriteCloser // Close하면 sshd가 입력 끝(EOF)을 본다
+	out     io.Reader
+	errOut  io.Reader    // sshd 표준 오류 (없으면 nil)
+	wait    func() error // sshd 쪽이 끝나기를 기다린다
+	kill    func()       // 기다려도 안 끝나면
 	cleanup func()
 }
 
@@ -92,7 +95,7 @@ func UnitArgs(id, account, publicKey string, notAfter time.Time) ([]string, erro
 	}
 	return append(args,
 		"-p", "ExecStartPre=/bin/sh -c "+systemdQuote(prepScript),
-		"--setenv=DOUVE_SSH_CONFIG="+sshdConfig(account, keyPath, "/etc/ssh/ssh_host_ed25519_key", true),
+		"--setenv=DOUVE_SSH_CONFIG="+sshdConfig(account, keyPath, "/etc/ssh/ssh_host_ed25519_key", true, ""),
 		"--setenv=DOUVE_SSH_KEYS="+authorizedKeyLine(publicKey, notAfter),
 		"--", sshdPath(), "-i", "-e", "-f", "/run/"+unit+"/sshd_config"), nil
 }
@@ -101,8 +104,8 @@ func UnitArgs(id, account, publicKey string, notAfter time.Time) ([]string, erro
 func Start(ctx context.Context, account, publicKey, stateDir string) (*Conn, error) {
 	notAfter := time.Now().Add(KeyLifetime)
 	if os.Geteuid() == 0 {
-		if selinuxEnforcing() {
-			return nil, ErrSELinux
+		if useTCP() { // 소켓 쌍을 sshd_t가 쓰지 못한다 → 127.0.0.1 임시 포트 (tcp.go, docs/douve-ssh.md S5)
+			return startTCP(ctx, account, publicKey, notAfter)
 		}
 		id, err := randomID()
 		if err != nil {
@@ -156,41 +159,51 @@ func startConn(cmd *sockexec.Cmd, cleanup func()) (*Conn, error) {
 		cleanup()
 		return nil, err
 	}
-	return &Conn{cmd: cmd, cleanup: cleanup}, nil
+	return &Conn{
+		in: cmd.StdinWriter(), out: cmd.StdoutReader(), errOut: cmd.StderrReader(),
+		wait: cmd.Wait,
+		kill: func() {
+			if cmd.Process != nil {
+				_ = cmd.Process.Kill()
+			}
+		},
+		cleanup: cleanup,
+	}, nil
 }
 
 // Serve는 통로(up)와 sshd를 한쪽이 끝날 때까지 잇는다. sshd의 표준 오류(기록)는 logLine으로 준다.
 func (c *Conn) Serve(up net.Conn, logLine func(string)) {
 	defer c.cleanup()
-	go func() {
-		buf := make([]byte, 4096)
-		for {
-			n, err := c.cmd.StderrReader().Read(buf)
-			if n > 0 && logLine != nil {
-				for _, l := range strings.Split(strings.TrimSpace(string(buf[:n])), "\n") {
-					logLine(strings.TrimSpace(l))
-				}
-			}
-			if err != nil {
-				return
-			}
-		}
-	}()
-	stdin := c.cmd.StdinWriter()
+	if c.errOut != nil {
+		go c.readLog(logLine)
+	}
 	done := make(chan struct{}, 2)
-	go func() { _, _ = io.Copy(stdin, up); stdin.Close(); done <- struct{}{} }()
-	go func() { _, _ = io.Copy(up, c.cmd.StdoutReader()); done <- struct{}{} }()
+	go func() { _, _ = io.Copy(c.in, up); c.in.Close(); done <- struct{}{} }()
+	go func() { _, _ = io.Copy(up, c.out); done <- struct{}{} }()
 	<-done
 	up.Close()
 	// 통로가 끊겼는데 sshd가 남아 있으면 잠깐 기다렸다 끝낸다 (입력 EOF로 스스로 끝나는 것이 보통)
 	waited := make(chan struct{})
-	go func() { _ = c.cmd.Wait(); close(waited) }()
+	go func() { _ = c.wait(); close(waited) }()
 	select {
 	case <-waited:
 	case <-time.After(5 * time.Second):
-		if c.cmd.Process != nil {
-			_ = c.cmd.Process.Kill()
-		}
+		c.kill()
 		<-waited
+	}
+}
+
+func (c *Conn) readLog(logLine func(string)) {
+	buf := make([]byte, 4096)
+	for {
+		n, err := c.errOut.Read(buf)
+		if n > 0 && logLine != nil {
+			for _, l := range strings.Split(strings.TrimSpace(string(buf[:n])), "\n") {
+				logLine(strings.TrimSpace(l))
+			}
+		}
+		if err != nil {
+			return
+		}
 	}
 }

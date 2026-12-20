@@ -21,6 +21,7 @@ import (
 
 	"github.com/5sick/douve/internal/actions"
 	"github.com/5sick/douve/internal/agent/backup"
+	"github.com/5sick/douve/internal/proto"
 	"github.com/5sick/douve/internal/termauth"
 	"github.com/5sick/douve/internal/vault"
 )
@@ -47,7 +48,7 @@ type restoreIn struct {
 func (b *backupRuntime) fetch(ctx context.Context, rid string, src int64, name, file string) {
 	fail := func(err error) {
 		b.log.Warn("되돌리기용 사본 보내기 실패", "backup", name, "err", err)
-		_ = b.send(map[string]any{"type": "backup_fetch_done", "rid": rid, "ok": false, "error": err.Error()})
+		_ = b.send(proto.BackupResult{Type: proto.BackupFetchDone, RID: rid, Error: err.Error()})
 	}
 	if src <= 0 || !backup.ValidName(name) || !validCopyFile(file) {
 		fail(errors.New("잘못된 사본 이름"))
@@ -76,25 +77,21 @@ func (b *backupRuntime) fetch(ctx context.Context, rid string, src int64, name, 
 		b.mu.Unlock()
 	}()
 	// 크기·SHA-256은 표시 파일의 값 (받는 쪽이 실제 내용으로 다시 계산해 서명한 값과 맞춰 본다)
-	err = b.stream(ctx, rid, "backup_fetch_data", full, st.Size(), meta.SHA256,
-		map[string]any{"created": meta.Created, "mac": meta.MAC}, o)
+	err = b.stream(ctx, rid, proto.BackupFetchData, full, st.Size(), meta.SHA256, meta.Created, meta.MAC, o)
 	if err != nil {
 		fail(err)
 		return
 	}
 	b.log.Info("되돌리기용 사본 보냄", "backup", name, "from", src, "file", file)
-	_ = b.send(map[string]any{"type": "backup_fetch_done", "rid": rid, "ok": true})
+	_ = b.send(proto.BackupResult{Type: proto.BackupFetchDone, RID: rid, OK: true})
 }
 
 // ---- 앱 서버: 받아서 확인하고 넣기 ----
 
-func (b *backupRuntime) restoreReply(rid, typ string, err error, extra map[string]any) {
-	m := map[string]any{"type": typ, "rid": rid, "ok": err == nil}
+func (b *backupRuntime) restoreReply(rid, typ string, err error, result any) {
+	m := proto.BackupResult{Type: typ, RID: rid, OK: err == nil, Result: result}
 	if err != nil {
-		m["error"] = err.Error()
-	}
-	for k, v := range extra {
-		m[k] = v
+		m.Error = err.Error()
 	}
 	_ = b.send(m)
 }
@@ -144,7 +141,7 @@ func (b *backupRuntime) restoreBegin(rid, name string, created int64, sum string
 		in := &restoreIn{name: name, created: created, sha256: sum, sel: sel, who: who, f: f, path: file, h: sha256.New()}
 		in.timer = time.AfterFunc(restoreIdle, func() {
 			if b.abortRestore(rid) {
-				b.restoreReply(rid, "backup_restored", errors.New("사본이 오지 않아 그만뒀습니다"), nil)
+				b.restoreReply(rid, proto.BackupRestored, errors.New("사본이 오지 않아 그만뒀습니다"), nil)
 			}
 		})
 		b.busy = true
@@ -152,7 +149,7 @@ func (b *backupRuntime) restoreBegin(rid, name string, created int64, sum string
 		b.log.Info("되돌리기 준비", "backup", name, "by", who)
 		return nil
 	}()
-	b.restoreReply(rid, "backup_restore_ready", err, nil)
+	b.restoreReply(rid, proto.BackupRestoreReady, err, nil)
 }
 
 // validServiceName: compose 서비스 이름 (영문·숫자·_.-)
@@ -197,7 +194,7 @@ func (b *backupRuntime) restoreData(ctx context.Context, rid string, seq int64, 
 	fail := func(err error) {
 		if b.abortRestore(rid) {
 			b.log.Warn("되돌리기 실패", "backup", in.name, "err", err)
-			b.restoreReply(rid, "backup_restored", err, nil)
+			b.restoreReply(rid, proto.BackupRestored, err, nil)
 		}
 	}
 	chunk, err := base64.StdEncoding.DecodeString(data)
@@ -221,7 +218,7 @@ func (b *backupRuntime) restoreData(ctx context.Context, rid string, seq int64, 
 	in.written += int64(len(chunk))
 	in.next++
 	in.timer.Reset(restoreIdle)
-	_ = b.send(map[string]any{"type": "backup_restore_ack", "rid": rid, "seq": seq})
+	_ = b.send(proto.Backup{Type: proto.BackupRestoreAck, RID: rid, Seq: seq})
 	if !last {
 		return
 	}
@@ -253,11 +250,11 @@ func (b *backupRuntime) restoreData(ctx context.Context, rid string, seq int64, 
 			Name: in.name, File: in.path, Selection: in.sel}})
 		if err != nil {
 			b.log.Warn("되돌리기 실패", "backup", in.name, "err", err)
-			b.restoreReply(rid, "backup_restored", err, nil)
+			b.restoreReply(rid, proto.BackupRestored, err, nil)
 			return
 		}
 		b.log.Info("되돌리기 끝", "backup", in.name)
-		b.restoreReply(rid, "backup_restored", nil, map[string]any{"result": res})
+		b.restoreReply(rid, proto.BackupRestored, nil, res)
 		go b.report(context.WithoutCancel(ctx))
 	}()
 }

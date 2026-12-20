@@ -6,7 +6,7 @@ Douve: 개인 서버 관리 도구. Hub(Go, 2026-10-30 C++에서 전환 — docs
 
 ## 저장소 구조
 - Go 모듈 하나(저장소 루트 go.mod, `github.com/5sick/douve`): `cmd/douve-hub`, `cmd/douve-agent`, `cmd/douve-sign`,
-  Hub 전용 `internal/hub/…`, Agent 전용 `internal/agent/…`, Hub·Agent 공통 `internal/vault`·`internal/sign`·`internal/actions`·`internal/termauth`(터미널 신뢰 목록·서명 문장)·`internal/webauthn`.
+  Hub 전용 `internal/hub/…`, Agent 전용 `internal/agent/…`, Hub·Agent 공통 `internal/vault`·`internal/sign`·`internal/actions`·`internal/termauth`(터미널 신뢰 목록·서명 문장)·`internal/webauthn`·`internal/proto`(Hub⇄Agent 메시지 형식, 지금은 파일·터미널만)·`internal/release`(릴리스 받기·서명 확인, 설치기와 `douve-hub update`).
 
 ## 명령
 - `make test` — 전체 단위 테스트 (변경 후 반드시 실행), `make e2e` — E2E

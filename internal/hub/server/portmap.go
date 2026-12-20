@@ -6,6 +6,7 @@ import (
 
 	"github.com/5sick/douve/internal/hub/cluster"
 	"github.com/5sick/douve/internal/hub/store"
+	"github.com/5sick/douve/internal/proto"
 )
 
 // 공유기 포트 자동 열기 (UPnP/NAT-PMP). 켠 노드가 입구면 80/443을 공유기에 요청하게 하고,
@@ -18,14 +19,14 @@ type portmapState struct {
 
 // portmapFor는 그 노드가 공유기에 열어 둘 포트다. "켜는 기능"의 공유기 포트 자동 열기가 켜져 있고,
 // 노드가 입구이고, 그 노드에서 켰을 때만 80/443. 아니면 빈 목록 (Agent가 연 포트를 닫는다).
-func (s *Server) portmapFor(n store.Node) map[string]any {
-	maps := []any{}
+func (s *Server) portmapFor(n store.Node) proto.PortmapConfig {
+	maps := []proto.PortMapping{} // 빈 목록 = 연 포트를 모두 닫는다
 	if s.settings.Features().PortForward && n.PortForward && n.Edge {
 		for _, p := range []int{80, 443} {
-			maps = append(maps, map[string]any{"proto": "tcp", "port": p})
+			maps = append(maps, proto.PortMapping{Proto: "tcp", Port: p})
 		}
 	}
-	return map[string]any{"type": "portmap", "mappings": maps}
+	return proto.PortmapConfig{Type: proto.Portmap, Mappings: maps}
 }
 
 // portmap은 노드의 공유기 포트 상태다 (없으면 null).
@@ -84,7 +85,7 @@ func (s *Server) ingestPortmap(nodeID int64, msg obj, _ []byte) any {
 }
 
 func (s *Server) portmapRoutes() {
-	s.onAgent("portmap_status", s.ingestPortmap)
+	s.onAgent(proto.PortmapStatus, s.ingestPortmap)
 
 	// 켜기/끄기: 공유기에 공개 포트를 여는 일이라 패스키 재확인
 	s.route("POST /api/nodes/portforward", Admin, sameOriginCheck|reauthCheck, func(w http.ResponseWriter, r *req) {

@@ -13,21 +13,25 @@ import (
 	"golang.org/x/crypto/ssh"
 )
 
-// 실제 서버에서 root로 돌리는 확인: systemd 유닛의 sshd -i가 소켓 쌍으로 이어지고, 그 계정으로 명령이 실행되는지.
+// 실제 서버에서 root로 돌리는 확인: systemd 유닛의 sshd -i가 소켓 쌍으로 이어지고(SELinux 강제 모드면 127.0.0.1 임시 포트로),
+// 그 계정으로 명령이 실행되는지.
 // 평소 시험에서는 건너뛴다.
 //
 //	go test -c -o /tmp/sshgate.test ./internal/agent/sshgate
 //	sudo DOUVE_SSHGATE_ROOT_TEST=<계정> /tmp/sshgate.test -test.run RootUnit -test.v
+//
+// SELinux가 없는 서버에서 포트 방식만 따로 보려면 DOUVE_SSHGATE_TCP=1을 더한다.
 func TestRootUnit(t *testing.T) {
 	account := os.Getenv("DOUVE_SSHGATE_ROOT_TEST")
 	if account == "" || os.Geteuid() != 0 {
 		t.Skip("root와 DOUVE_SSHGATE_ROOT_TEST=<계정>이 있을 때만")
 	}
-	if selinuxEnforcing() { // 아직 지원하지 않음: 이유 없는 EOF 대신 분명한 오류
-		if _, err := Start(context.Background(), account, "ssh-ed25519 AAAA", t.TempDir()); err != ErrSELinux {
-			t.Fatalf("SELinux 강제 모드: %v", err)
-		}
-		t.Skip("SELinux 강제 모드: ErrSELinux 확인")
+	if os.Getenv("DOUVE_SSHGATE_TCP") == "1" {
+		useTCP = func() bool { return true }
+		t.Cleanup(func() { useTCP = func() bool { return selinuxEnforcing() } })
+	}
+	if useTCP() {
+		t.Log("SELinux 강제 모드: 127.0.0.1 임시 포트 + nftables 경로로 시험한다")
 	}
 	run := func(signer ssh.Signer, authorized ssh.PublicKey, user string) (string, error) {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -84,7 +88,7 @@ func TestRootUnit(t *testing.T) {
 	}
 	if left, _ := os.ReadDir("/run"); true {
 		for _, e := range left {
-			if strings.HasPrefix(e.Name(), "douve-ssh-") {
+			if strings.HasPrefix(e.Name(), "douve-ssh-") && !useTCP() { // 포트 경로는 유닛 멈춤을 기다리지 않는다
 				t.Errorf("임시 설정이 남음: /run/%s", e.Name())
 			}
 		}

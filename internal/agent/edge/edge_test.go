@@ -24,6 +24,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -482,6 +483,14 @@ func TestAutoModeFallsBackToTunnel(t *testing.T) {
 	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
 	const unreachable = "192.0.2.1:8080" // TEST-NET: 입구에서는 닿지 않음
 	h := NewHandler(slog.New(slog.NewTextHandler(io.Discard, nil)))
+	// 입구에서 그 주소로는 닿지 않는다(답 없이 시간 초과). 실제 네트워크에 맡기면 TEST-NET 주소를 바로 거절하는
+	// 환경(클라우드 샌드박스 등)에서는 "앱 꺼짐"으로 보여 터널로 넘어가지 않는다 — 그건 의도된 동작이다.
+	var directTries atomic.Int32
+	h.directDial = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		directTries.Add(1)
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
 	h.SetTable(&Table{VerifyURL: "http://x/v", LoginURL: "https://x/l", SelfNode: 1,
 		Nodes:  []NodeInfo{{ID: 2, PubKey: base64.RawURLEncoding.EncodeToString(pub), Mode: "auto"}},
 		Routes: []Route{{Host: "home.example.com", Upstream: unreachable, Auth: "public", NodeID: 2}}})
@@ -513,6 +522,9 @@ func TestAutoModeFallsBackToTunnel(t *testing.T) {
 	resp, _ = get(t, front, "home.example.com", "/y", nil)
 	if resp.StatusCode != 200 || time.Since(start) > first/2 {
 		t.Fatalf("직통 실패가 캐시되지 않음 (첫 %v, 두 번째 %v)", first, time.Since(start))
+	}
+	if n := directTries.Load(); n != 1 {
+		t.Fatalf("직통 시도 %d번 (기억한 동안은 바로 터널이어야 함)", n)
 	}
 }
 
@@ -567,5 +579,60 @@ func TestRouteVerifyURL(t *testing.T) {
 	}
 	if got := (&Route{}).verifyURL("http://hub/v"); got != "http://hub/v" {
 		t.Fatal(got)
+	}
+}
+
+// 대상 서버 방화벽이 입구의 직접 연결만 거절(tcp-reset)하면 auto는 터널로 간다. 앱이 꺼져서 터널도 거절당하면
+// 거절을 그대로(→ 502) 돌려준다.
+func TestAutoModeRefusedDirectTriesTunnel(t *testing.T) {
+	app := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Connection", "close") // 요청마다 새로 다이얼하게 (연결 재사용이면 길을 다시 고르지 않는다)
+		json.NewEncoder(w).Encode(map[string]string{"path": r.URL.Path})
+	}))
+	defer app.Close()
+	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
+	const upstream = "192.0.2.1:8080"
+	h := NewHandler(slog.New(slog.NewTextHandler(io.Discard, nil)))
+	h.restartWait, h.restartGrace = 300*time.Millisecond, 200*time.Millisecond
+	var directTries atomic.Int32
+	h.directDial = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		directTries.Add(1)
+		return nil, &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED}
+	}
+	h.SetTable(&Table{VerifyURL: "http://x/v", LoginURL: "https://x/l", SelfNode: 1,
+		Nodes:  []NodeInfo{{ID: 2, PubKey: base64.RawURLEncoding.EncodeToString(pub), Mode: "auto"}},
+		Routes: []Route{{Host: "home.example.com", Upstream: upstream, Auth: "public", NodeID: 2}}})
+	srv := httptest.NewServer(h.Tunnels())
+	defer srv.Close()
+	var appDown atomic.Bool
+	cl := tunnel.NewClient(2, priv, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	cl.DialFunc = func(addr string) (net.Conn, error) {
+		if appDown.Load() {
+			return nil, &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED}
+		}
+		return net.Dial("tcp", strings.TrimPrefix(app.URL, "http://"))
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cl.Configure(strings.Replace(srv.URL, "http", "ws", 1)+tunnel.Path, []string{upstream})
+	go cl.Run(ctx)
+	for i := 0; i < 100 && !h.Tunnels().Connected(2); i++ {
+		time.Sleep(20 * time.Millisecond)
+	}
+	front := httptest.NewServer(h)
+	defer front.Close()
+	if resp, body := get(t, front, "home.example.com", "/x", nil); resp.StatusCode != 200 || body["path"] != "/x" {
+		t.Fatalf("방화벽 거절인데 터널로 안 감 %d %+v", resp.StatusCode, body)
+	}
+	if resp, _ := get(t, front, "home.example.com", "/y", nil); resp.StatusCode != 200 || directTries.Load() != 1 {
+		t.Fatalf("직통 거절이 기억되지 않음: %d, 직통 %d번", resp.StatusCode, directTries.Load())
+	}
+	// 앱이 꺼짐: 직통 기억을 지우고(1분 지남과 같음) 터널도 거절 → 502
+	h.directMu.Lock()
+	delete(h.direct, upstream)
+	h.directMu.Unlock()
+	appDown.Store(true)
+	if resp, _ := get(t, front, "home.example.com", "/z", nil); resp.StatusCode != http.StatusBadGateway {
+		t.Fatalf("앱이 꺼졌는데 %d", resp.StatusCode)
 	}
 }

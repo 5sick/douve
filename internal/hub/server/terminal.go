@@ -11,13 +11,16 @@ import (
 	"path/filepath"
 	"regexp"
 	"strconv"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
 
 	"github.com/5sick/douve/internal/hub/store"
 	"github.com/5sick/douve/internal/hub/term"
+	"github.com/5sick/douve/internal/proto"
 	"github.com/5sick/douve/internal/termauth"
 )
 
@@ -36,6 +39,24 @@ import (
 //                  {"t":"exit","code":n,"error":"…"}
 
 const termTailMax = 256 << 10
+
+// appendTail은 출력 끝부분(다시 붙을 때 보낼 것)에 덧붙인다. 매번 잘라 새로 만들면 출력이 쏟아질 때 조각마다
+// 256KB를 복사해 Hub CPU를 다 쓴다: 두 배까지 자라게 두었다가 한 번에 끝 termTailMax만 남긴다 (제자리 복사).
+func appendTail(tail, raw []byte) []byte {
+	tail = append(tail, raw...)
+	if len(tail) > 2*termTailMax {
+		tail = append(tail[:0], tail[len(tail)-termTailMax:]...)
+	}
+	return tail
+}
+
+// lastTail: 다시 붙을 때 보낼 끝 termTailMax바이트
+func lastTail(tail []byte) []byte {
+	if len(tail) > termTailMax {
+		return tail[len(tail)-termTailMax:]
+	}
+	return tail
+}
 
 var termResumeWindow = 10 * time.Minute // 시험에서 줄인다
 
@@ -73,7 +94,10 @@ type ticket struct {
 type termSession struct {
 	sid, nodeName, user, ip, recName string
 	nodeID, userID                   int64
-	browser                          *websocket.Conn
+	browser                          *websocket.Conn // ts.mu로 보호
+	q                                *wsQueue        // browser로 가는 줄 (ts.mu로 보호, 끊겨 있으면 nil)
+	cur                              atomic.Pointer[wsQueue]
+	paused                           atomic.Bool // Agent에 term_pause를 보낸 상태
 	startedAt                        int64
 	started                          time.Time
 
@@ -94,9 +118,46 @@ type termSession struct {
 // send는 지금 붙어 있는 브라우저에 보낸다 (끊겨 있으면 버린다 — 출력은 tail에 남는다).
 func (ts *termSession) send(v any) {
 	ts.mu.Lock()
-	c := ts.browser
+	q := ts.q
 	ts.mu.Unlock()
-	sendWS(c, v)
+	q.push(v)
+}
+
+// 터미널 출력 흐름 제어. 브라우저로 가는 줄은 따로 쓰므로 느린 브라우저가 같은 서버의 다른 메시지를 막지 않는다.
+// 줄이 termPauseAt를 넘으면 Agent에 term_pause(셸 출력을 그만 읽음), termResumeAt 아래로 줄면 term_resume.
+// 흐름 제어를 모르는 예전 Agent면 줄이 termQueueMax를 넘을 때 그 브라우저 연결을 끊는다 (다시 붙어 최근 출력을 받는다).
+var (
+	termPauseAt  = 256 << 10
+	termResumeAt = 64 << 10
+	termQueueMax = 16 << 20 // 시험에서 바꾼다
+)
+
+// termQueue는 브라우저 연결 c로 가는 줄을 만든다 (ts.cur로 지정하는 것은 호출자 몫).
+func (s *Server) termQueue(ts *termSession, c *websocket.Conn) *wsQueue {
+	var q *wsQueue
+	q = newWSQueue(c, termQueueMax, func(n int) {
+		if ts.cur.Load() != q { // 이어받기 등으로 바뀐 옛 줄
+			return
+		}
+		s.termFlow(ts, n)
+	})
+	return q
+}
+
+func (s *Server) termFlow(ts *termSession, queued int) {
+	if queued >= termPauseAt {
+		if ts.paused.CompareAndSwap(false, true) {
+			s.sendAgent(ts.nodeID, proto.Term{Type: proto.TermPause, SID: ts.sid})
+		}
+	} else if queued <= termResumeAt {
+		s.termUnpause(ts)
+	}
+}
+
+func (s *Server) termUnpause(ts *termSession) {
+	if ts.paused.CompareAndSwap(true, false) {
+		s.sendAgent(ts.nodeID, proto.Term{Type: proto.TermResume, SID: ts.sid})
+	}
 }
 
 // loginBinding은 요청의 로그인 세션을 나타낸다 (세션 쿠키, 없으면 Tailscale 신원).
@@ -121,7 +182,31 @@ type termRelay struct {
 	history  []termRecord      // 최근 500개 (보안 감시: 그 시각에 누가 터미널을 쓰고 있었나)
 }
 
+// 녹화 파일 이름: 날짜-시각-서버(slug)-계정(slug)-세션ID.cast. 서버·계정 slug와 세션 ID(base64url)에 모두 '-'가 들어갈 수
+// 있어 이름만으로는 나누는 곳이 모호하다 → recNameParts가 옆의 .json(세션 ID·서버·계정)을 먼저 쓴다.
 var recNameRe = regexp.MustCompile(`^(\d{8})-(\d{6})-([a-z0-9-]+)-([a-z0-9-]+)-([A-Za-z0-9_-]+)\.cast$`)
+
+// 지금 만드는 이름 (세션 ID = 12바이트 base64url = 16글자). 예전 이름은 recNameRe로.
+var recNameNowRe = regexp.MustCompile(`^(\d{8})-(\d{6})-([a-z0-9-]+?)-([a-z0-9-]+)-([A-Za-z0-9_-]{16})\.cast$`)
+
+// recNameParts는 녹화 이름을 날짜·시각·서버·계정·세션 ID로 나눈다 (맞지 않으면 nil).
+// 1) 녹화 정보(.json)가 있고 이름이 그것과 맞으면 그대로, 2) 지금 형식(세션 ID 16글자), 3) 예전 형식.
+func recNameParts(name string, meta recMeta, hasMeta bool) []string {
+	m := recNameRe.FindStringSubmatch(name)
+	if m == nil {
+		return nil
+	}
+	if hasMeta && meta.SID != "" {
+		mid := slug(meta.NodeName) + "-" + slug(meta.Account)
+		if name == m[1]+"-"+m[2]+"-"+mid+"-"+meta.SID+".cast" {
+			return []string{m[1], m[2], slug(meta.NodeName), slug(meta.Account), meta.SID}
+		}
+	}
+	if n := recNameNowRe.FindStringSubmatch(name); n != nil {
+		return n[1:]
+	}
+	return m[1:]
+}
 
 func (s *Server) recordingsDir() string {
 	return filepath.Join(filepath.Dir(s.cfg.DatabasePath), "recordings")
@@ -209,10 +294,16 @@ func (s *Server) terminalWS(w http.ResponseWriter, r *http.Request) {
 	if c == nil {
 		return
 	}
-	defer c.CloseNow()
 	now := s.now()
 	ts := &termSession{sid: store.RandomToken(12), nodeID: t.NodeID, nodeName: t.NodeName, user: t.User,
 		userID: sess.UserID, ip: s.clientIP(r), browser: c, startedAt: now, started: time.Now(), bind: loginBinding(r, sess)}
+	q := s.termQueue(ts, c)
+	ts.q = q
+	ts.cur.Store(q)
+	defer func() {
+		q.release(5 * time.Second) // 끝 메시지(exit)를 쓸 시간
+		c.CloseNow()
+	}()
 	resumeToken := store.RandomToken(32)
 	ts.resume = sha256.Sum256([]byte(resumeToken))
 	cols, rows := t.Cols, t.Rows
@@ -239,8 +330,8 @@ func (s *Server) terminalWS(w http.ResponseWriter, r *http.Request) {
 	s.terms.mu.Unlock()
 
 	// 사용자의 패스키 서명 (Agent가 신뢰 목록으로 직접 확인한 뒤에만 셸을 띄운다)
-	if !s.sendAgent(ts.nodeID, map[string]any{"type": "term_open", "sid": ts.sid, "user": ts.user, "cols": cols,
-		"rows": rows, "auth": t.Auth}) {
+	if !s.sendAgent(ts.nodeID, proto.Term{Type: proto.TermOpen, SID: ts.sid, User: ts.user, Cols: cols,
+		Rows: rows, Auth: t.Auth}) {
 		s.finishTerm(ts, -1, "서버가 Douve에 접속해 있지 않습니다")
 		return
 	}
@@ -271,20 +362,20 @@ func (s *Server) termReadLoop(ts *termSession, c *websocket.Conn) bool {
 		if json.Unmarshal(data, &m) != nil || m == nil {
 			continue
 		}
-		out := map[string]any{"sid": ts.sid}
+		out := proto.Term{SID: ts.sid}
 		switch m.str("t") {
 		case "in":
-			out["type"], out["data"] = "term_in", m.str("d")
+			out.Type, out.Data = proto.TermIn, m.str("d")
 		case "resize":
 			cl, rw := min(max(m.intOr("c", 80), 1), 1000), min(max(m.intOr("r", 24), 1), 1000)
-			out["type"], out["cols"], out["rows"] = "term_resize", cl, rw
+			out.Type, out.Cols, out.Rows = proto.TermResize, cl, rw
 			ts.mu.Lock()
 			ts.rec.Resize(cl, rw, time.Since(ts.started).Seconds())
 			ts.mu.Unlock()
 		case "close":
 			return true
 		case "cwd": // 지금 셸 폴더 (파일 올리기·내려받기 기본 폴더)
-			out["type"] = "term_cwd"
+			out.Type = proto.TermCwd
 		default:
 			continue
 		}
@@ -307,11 +398,15 @@ func (s *Server) termBrowserGone(ts *termSession, c *websocket.Conn, userClosed 
 	}
 	if userClosed {
 		ts.mu.Unlock()
-		s.sendAgent(ts.nodeID, map[string]any{"type": "term_close", "sid": ts.sid})
+		s.sendAgent(ts.nodeID, proto.Term{Type: proto.TermClose, SID: ts.sid})
 		s.finishTerm(ts, 0, "")
 		return
 	}
 	ts.browser = nil
+	ts.q.stop()
+	ts.q = nil
+	ts.cur.Store(nil)
+	s.termUnpause(ts) // 끊긴 동안 출력은 tail에만 쌓는다
 	if ts.detached != nil {
 		ts.detached.Stop()
 	}
@@ -320,7 +415,7 @@ func (s *Server) termBrowserGone(ts *termSession, c *websocket.Conn, userClosed 
 		gone := ts.browser == nil
 		ts.mu.Unlock()
 		if gone {
-			s.sendAgent(ts.nodeID, map[string]any{"type": "term_close", "sid": ts.sid})
+			s.sendAgent(ts.nodeID, proto.Term{Type: proto.TermClose, SID: ts.sid})
 			s.finishTerm(ts, 0, "끊긴 뒤 10분 동안 다시 연결하지 않아 닫았습니다")
 		}
 	})
@@ -333,8 +428,12 @@ func (s *Server) terminalResume(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
-	defer c.CloseNow()
 	c.SetReadLimit(1 << 20)
+	var bq *wsQueue
+	defer func() {
+		bq.release(5 * time.Second)
+		c.CloseNow()
+	}()
 	now := s.now()
 	q := r.URL.Query()
 	if r.Header.Get("Origin") != s.cfg.Origin() {
@@ -358,20 +457,24 @@ func (s *Server) terminalResume(w http.ResponseWriter, r *http.Request) {
 	}
 	from, _ := strconv.ParseInt(q.Get("from"), 10, 64)
 	ts.mu.Lock()
-	old := ts.browser
-	ts.browser = c
+	old, oldQ := ts.browser, ts.q
+	bq = s.termQueue(ts, c)
+	ts.browser, ts.q = c, bq
+	ts.cur.Store(bq)
+	oldQ.stop()
 	if ts.detached != nil {
 		ts.detached.Stop()
 		ts.detached = nil
 	}
 	// 받은 위치 뒤부터 다시 보낸다. 다 보낼 때까지 잠가 두어 새 출력이 앞질러 가지 않게 한다.
 	total := int64(ts.outBytes)
-	start := total - int64(len(ts.tail))
+	tail := lastTail(ts.tail)
+	start := total - int64(len(tail))
 	from = min(max(from, start), total)
-	sendWS(c, map[string]any{"t": "resumed", "from": from, "sid": ts.sid})
-	for rest := ts.tail[from-start:]; len(rest) > 0; {
+	bq.push(map[string]any{"t": "resumed", "from": from, "sid": ts.sid})
+	for rest := tail[from-start:]; len(rest) > 0; {
 		n := min(len(rest), 32<<10)
-		sendWS(c, map[string]string{"t": "out", "d": base64.StdEncoding.EncodeToString(rest[:n])})
+		bq.push(map[string]string{"t": "out", "d": base64.StdEncoding.EncodeToString(rest[:n])})
 		rest = rest[n:]
 	}
 	ts.mu.Unlock()
@@ -386,16 +489,20 @@ func (s *Server) terminalResume(w http.ResponseWriter, r *http.Request) {
 }
 
 // Agent에서 온 term_opened / term_out / term_exit
-func (s *Server) termFromAgent(nodeID int64, msg obj, _ []byte) any {
+func (s *Server) termFromAgent(nodeID int64, raw []byte) bool {
+	var msg proto.Term
+	if json.Unmarshal(raw, &msg) != nil || !strings.HasPrefix(msg.Type, "term_") {
+		return false
+	}
 	s.terms.mu.Lock()
-	ts := s.terms.sessions[msg.str("sid")]
+	ts := s.terms.sessions[msg.SID]
 	s.terms.mu.Unlock()
 	// 다른 노드의 세션에 끼어들 수 없도록 노드 일치 확인
 	if ts == nil || ts.nodeID != nodeID {
-		return nil
+		return true
 	}
-	switch msg.str("type") {
-	case "term_opened":
+	switch msg.Type {
+	case proto.TermOpened:
 		s.terms.mu.Lock()
 		tok := s.terms.tokens[ts.sid]
 		delete(s.terms.tokens, ts.sid)
@@ -404,28 +511,24 @@ func (s *Server) termFromAgent(nodeID int64, msg obj, _ []byte) any {
 		ts.opened = true
 		ts.mu.Unlock()
 		ts.send(map[string]string{"t": "opened", "sid": ts.sid, "resume": tok})
-	case "term_out":
-		d := msg.str("data")
+	case proto.TermOut:
+		d := msg.Data
 		raw, err := base64.StdEncoding.DecodeString(d) // Agent는 표준 base64를 쓴다
 		if err != nil {
-			return nil
+			return true
 		}
 		ts.mu.Lock()
 		ts.outBytes += len(raw)
 		ts.rec.Output(raw, time.Since(ts.started).Seconds())
-		ts.tail = append(ts.tail, raw...)
-		if over := len(ts.tail) - termTailMax; over > 0 {
-			ts.tail = append(ts.tail[:0:0], ts.tail[over:]...)
-		}
-		c := ts.browser
-		sendWS(c, map[string]string{"t": "out", "d": d}) // 잠근 채로: 다시 붙을 때 보내는 앞부분과 순서가 섞이지 않게
+		ts.tail = appendTail(ts.tail, raw)
+		ts.q.push(map[string]string{"t": "out", "d": d}) // 잠근 채로: 다시 붙을 때 보내는 앞부분과 순서가 섞이지 않게 (줄에 넣기만 하므로 막히지 않는다)
 		ts.mu.Unlock()
-	case "term_cwd":
-		ts.send(map[string]string{"t": "cwd", "path": store.Clip(msg.str("path"), 4096)})
-	case "term_exit":
-		s.finishTerm(ts, msg.intOr("code", 0), msg.str("error"))
+	case proto.TermCwd:
+		ts.send(map[string]string{"t": "cwd", "path": store.Clip(msg.Path, 4096)})
+	case proto.TermExit:
+		s.finishTerm(ts, msg.Code, msg.Error)
 	}
-	return nil
+	return true
 }
 
 func (s *Server) finishTerm(ts *termSession, code int, why string) {
@@ -452,17 +555,15 @@ func (s *Server) finishTerm(ts *termSession, code int, why string) {
 	if ts.detached != nil {
 		ts.detached.Stop()
 	}
-	c := ts.browser
+	q := ts.q
 	ts.mu.Unlock()
 	if why != "" {
 		detail += " (" + why + ")"
 	}
 	s.writeRecMeta(ts, now, code, why)
 	s.audit(uid(ts.userID), "terminal_closed", ts.ip, detail, now)
-	if c != nil {
-		sendWS(c, map[string]any{"t": "exit", "code": code, "error": why})
-		go c.Close(websocket.StatusNormalClosure, "closed")
-	}
+	q.push(map[string]any{"t": "exit", "code": code, "error": why})
+	q.finish() // 다 쓰고 정상 종료로 닫는다
 }
 
 func (s *Server) termNodeDisconnected(nodeID int64) {
@@ -641,7 +742,7 @@ func (s *Server) takeSigned(w http.ResponseWriter, r *req, kind string, challeng
 func (s *Server) terminalRoutes() {
 	_ = os.MkdirAll(s.recordingsDir(), 0o700)
 	_ = os.Chmod(s.recordingsDir(), 0o700)
-	s.onAgent("term_", s.termFromAgent)
+	s.onAgentTyped("term_", s.termFromAgent)
 	s.onDisconnect = append(s.onDisconnect, s.termNodeDisconnected)
 	s.mux.HandleFunc("GET /api/terminal/ws", s.terminalWS)
 

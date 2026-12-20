@@ -542,9 +542,9 @@ const NAV = [
   { key: 'home', href: '/', label: '홈', icon: 'house' },
   { key: 'servers', href: '/dashboard', label: '서버', icon: 'server', need: 'operator' },
   { key: 'apps', href: '/apps', label: '앱', icon: 'package', need: 'operator' },
-  { key: 'people', href: '/people', label: '사람', icon: 'user', need: 'admin' },
+  { key: 'people', href: '/people', label: '사람', icon: 'users', need: 'admin' },
   { key: 'settings', href: '/settings', label: '설정', icon: 'settings', need: 'admin' },
-  { key: 'account', href: '/account', label: '계정', icon: 'user' },
+  { key: 'account', href: '/account', label: '계정', icon: 'circle-user' },
 ];
 // 메뉴 안의 탭. 화면의 data-shell이 탭 key다
 const SECTIONS = {
@@ -553,7 +553,7 @@ const SECTIONS = {
     { key: 'security', href: '/security', label: '보안', need: 'admin' },
   ],
   apps: [
-    { key: 'apps', href: '/apps', label: '앱', need: 'admin' },
+    { key: 'apps', href: '/apps', label: '앱', need: 'operator' }, // 운영자: 허락된 서버의 앱 (비밀값 없이)
     { key: 'services', href: '/services', label: '서비스', need: 'operator' },
     { key: 'backups', href: '/backups', label: '백업', need: 'admin' },
   ],

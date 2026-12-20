@@ -388,3 +388,201 @@ func TestAttachAppLive(t *testing.T) {
 		t.Fatal(none)
 	}
 }
+
+// 앱 다시 시작·최근 로그: 관리자만, 패스키 서명(계정까지), 로그는 끝부분만·한 번만 내준다.
+func TestAppRestartAndLogs(t *testing.T) {
+	s, hs := testServer(t)
+	admin := loginAs(t, s, "admin@example.com", store.RoleAdmin)
+	op := loginAs(t, s, "op@example.com", store.RoleOperator)
+	u, _ := store.FindUserByEmail(s.db, "admin@example.com")
+	key := newSoftKey(t, s, u.ID)
+	id, nodeKey := enroll(t, s, "web")
+	agent := dial(t, hs)
+	agent.auth(id, nodeKey, "")
+	waitFor(t, func() bool { return s.connected(id) })
+
+	act := func(req map[string]any) (int, map[string]any, string) {
+		code, opt := call(t, hs, admin, "POST", "/api/compose/action/options", jsonBody(req))
+		if code != 200 {
+			return code, opt, ""
+		}
+		pk := opt["publicKey"].(map[string]any)
+		code, res := call(t, hs, admin, "POST", "/api/compose/action", jsonBody(map[string]any{"pending": opt["pending"],
+			"credential": key.sign(s, pk["challenge"].(string))}))
+		return code, res, opt["action"].(string)
+	}
+	// 이 서버 권한이 없는 운영자는 서명할 문장도 받지 못한다 (운영자 권한은 TestAppRestartLogsForOperator)
+	if code, _ := call(t, hs, op, "POST", "/api/compose/action/options", jsonBody(map[string]any{"node_id": id, "op": "logs", "project": "blog"})); code != 404 {
+		t.Fatal("운영자", code)
+	}
+
+	// 다시 시작 (계정 앱): 서명 문장에 계정/앱
+	code, res, action := act(map[string]any{"node_id": id, "op": "restart", "project": "blog", "owner": "alice"})
+	if code != 200 || action != "app-restart:alice/blog" {
+		t.Fatal(code, res, action)
+	}
+	m, _ := agent.read()
+	if m["type"] != "app_restart" || m["project"] != "blog" || m["owner"] != "alice" || m["auth"] == nil {
+		t.Fatal(m)
+	}
+	auth := m["auth"].(map[string]any)
+	var oa termauth.OpenAuth
+	b, _ := json.Marshal(auth)
+	json.Unmarshal(b, &oa)
+	cd, _ := b64.DecodeString(oa.ClientData)
+	var c struct{ Challenge string }
+	json.Unmarshal(cd, &c)
+	if c.Challenge != b64.EncodeToString(sha256Sum(termauth.ActionStatement(id, "app-restart:alice/blog", oa.TS, oa.Nonce))) {
+		t.Fatal("서명한 문장이 Agent가 확인할 문장과 다름")
+	}
+	rid := res["rid"].(string)
+	agent.send(map[string]any{"type": "app_done", "rid": rid, "ok": true, "result": map[string]any{"output": "restarted"}})
+	waitFor(t, func() bool { return auditCount(s, "app_restart") == 1 })
+	if _, st := call(t, hs, admin, "GET", "/api/compose/action/status?rid="+rid, ""); st["result"].(map[string]any)["output"] != "restarted" {
+		t.Fatal(st)
+	}
+
+	// 최근 로그: 끝부분만, 한 번만
+	code, res, action = act(map[string]any{"node_id": id, "op": "logs", "project": "blog"})
+	if code != 200 || action != "app-logs:blog" {
+		t.Fatal(code, res, action)
+	}
+	if m, _ = agent.read(); m["type"] != "app_logs" || m["project"] != "blog" || m["owner"] != nil {
+		t.Fatal(m)
+	}
+	rid = res["rid"].(string)
+	big := strings.Repeat("가", 30000) + "끝"
+	agent.send(map[string]any{"type": "app_done", "rid": rid, "ok": true, "result": map[string]any{"output": big}})
+	var st map[string]any
+	waitFor(t, func() bool {
+		_, st = call(t, hs, admin, "GET", "/api/compose/action/status?rid="+rid, "")
+		return st["done"] == true
+	})
+	r := st["result"].(map[string]any)
+	out := r["output"].(string)
+	if len(out) > appLogMax || !strings.HasSuffix(out, "끝") || !strings.HasPrefix(out, "가") || r["truncated"] != true {
+		t.Fatal(len(out), r["truncated"])
+	}
+	if code, _ := call(t, hs, admin, "GET", "/api/compose/action/status?rid="+rid, ""); code != 404 {
+		t.Fatal("로그 결과는 한 번만", code)
+	}
+	if auditCount(s, "app_logs") != 1 {
+		t.Fatal("로그 감사 기록")
+	}
+	// 실패도 기록
+	code, res, _ = act(map[string]any{"node_id": id, "op": "restart", "project": "blog"})
+	if code != 200 {
+		t.Fatal(code, res)
+	}
+	agent.read()
+	agent.send(map[string]any{"type": "app_done", "rid": res["rid"], "ok": false, "error": "다시 시작 실패"})
+	waitFor(t, func() bool { return auditCount(s, "app_restart_failed") == 1 })
+
+	// 잘못된 앱·계정 이름
+	for _, req := range []map[string]any{{"node_id": id, "op": "restart", "project": "../x"}, {"node_id": id, "op": "logs", "project": ""},
+		{"node_id": id, "op": "logs", "project": "blog", "owner": "Root!"}} {
+		if code, _ := call(t, hs, admin, "POST", "/api/compose/action/options", jsonBody(req)); code != 400 {
+			t.Error(req, code)
+		}
+	}
+}
+
+// 12-13 사용자 결정: 최근 로그·다시 시작은 그 서버 권한이 있는 운영자에게도 연다 (패스키 서명·감사는 같음).
+// 보관함·비밀값 작업은 계속 관리자만이고, 운영자의 앱 목록에는 찾은 비밀값·보관함이 없다.
+func TestAppRestartLogsForOperator(t *testing.T) {
+	s, hs := testServer(t)
+	admin := loginAs(t, s, "admin@example.com", store.RoleAdmin)
+	id, nodeKey := enroll(t, s, "web")
+	other, _ := enroll(t, s, "other")
+	opTok := loginAs(t, s, "op@example.com", store.RoleOperator)
+	ou, _ := store.FindUserByEmail(s.db, "op@example.com")
+	if err := s.db.Tx(func(tx *sqlTx) error { return store.SetAccess(tx, ou.ID, store.RoleOperator, []int64{id}, nil) }); err != nil {
+		t.Fatal(err)
+	}
+	stranger := loginAs(t, s, "stranger@example.com", store.RoleOperator)
+	opKey := newSoftKey(t, s, ou.ID)
+	agent := dial(t, hs)
+	agent.auth(id, nodeKey, "")
+	waitFor(t, func() bool { return s.connected(id) })
+
+	finding := map[string]any{"key": "DB_PASSWORD", "name": "blog.db_password", "preview": "8자", "services": []any{"db"}}
+	app := map[string]any{"name": "blog", "dir": "/srv/blog", "services": []any{"db"}, "findings": []any{finding}, "running": 1, "total": 1}
+	for _, n := range []int64{id, other} {
+		if err := store.SaveAppReport(s.db, n, map[string]any{"apps": []any{app}, "vault_pubkey": "pub"}, s.now()); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 앱 목록: 허락된 서버만, 비밀값 없이
+	code, m := call(t, hs, opTok, "GET", "/api/compose", "")
+	if code != 200 || m["manage"] != false {
+		t.Fatal(code, m)
+	}
+	nodes := m["nodes"].([]any)
+	if len(nodes) != 1 || nodes[0].(map[string]any)["name"] != "web" {
+		t.Fatalf("허락된 서버만: %v", nodes)
+	}
+	n := nodes[0].(map[string]any)
+	a := n["apps"].([]any)[0].(map[string]any)
+	if len(a["findings"].([]any)) != 0 || len(n["secrets"].([]any)) != 0 || n["vault_pubkey"] != "" {
+		t.Fatalf("운영자에게 비밀값이 감: %v", n)
+	}
+	if code, m := call(t, hs, admin, "GET", "/api/compose", ""); code != 200 || m["manage"] != true ||
+		len(m["nodes"].([]any)) != 2 || len(m["nodes"].([]any)[0].(map[string]any)["apps"].([]any)[0].(map[string]any)["findings"].([]any)) != 1 {
+		t.Fatal("관리자 목록", code, m)
+	}
+	if _, m := call(t, hs, stranger, "GET", "/api/compose", ""); len(m["nodes"].([]any)) != 0 {
+		t.Fatal("서버 권한 없는 운영자", m)
+	}
+
+	// 보관함·비밀값 작업은 관리자만
+	for _, op := range []string{"import", "deploy", "uninstall"} {
+		if code, _ := call(t, hs, opTok, "POST", "/api/compose/action/options", jsonBody(map[string]any{"node_id": id, "op": op, "project": "blog"})); code != 403 {
+			t.Errorf("%s: %d", op, code)
+		}
+	}
+	if code, _ := call(t, hs, opTok, "POST", "/api/compose/scan", jsonBody(map[string]any{"node_id": id})); code != 403 {
+		t.Error("다시 찾기", code)
+	}
+	if code, _ := call(t, hs, stranger, "POST", "/api/compose/action/options", jsonBody(map[string]any{"node_id": id, "op": "restart", "project": "blog"})); code != 404 {
+		t.Error("서버 권한 없는 운영자", code)
+	}
+
+	// 다시 시작: 운영자 자신의 패스키로 서명, Agent에 그대로, 감사 기록
+	code, opt := call(t, hs, opTok, "POST", "/api/compose/action/options", jsonBody(map[string]any{"node_id": id, "op": "restart", "project": "blog"}))
+	if code != 200 || opt["action"] != "app-restart:blog" {
+		t.Fatal(code, opt)
+	}
+	pk := opt["publicKey"].(map[string]any)
+	code, res := call(t, hs, opTok, "POST", "/api/compose/action", jsonBody(map[string]any{"pending": opt["pending"],
+		"credential": opKey.sign(s, pk["challenge"].(string))}))
+	if code != 200 {
+		t.Fatal(code, res)
+	}
+	if msg, _ := agent.read(); msg["type"] != "app_restart" || msg["project"] != "blog" || msg["auth"] == nil {
+		t.Fatal(msg)
+	}
+	rid := res["rid"].(string)
+	agent.send(map[string]any{"type": "app_done", "rid": rid, "ok": true, "result": map[string]any{"output": "restarted"}})
+	waitFor(t, func() bool { return auditCount(s, "app_restart") == 1 })
+	if code, _ := call(t, hs, admin, "GET", "/api/compose/action/status?rid="+rid, ""); code != 404 {
+		t.Error("남의 결과가 보임", code)
+	}
+	if _, st := call(t, hs, opTok, "GET", "/api/compose/action/status?rid="+rid, ""); st["done"] != true {
+		t.Fatal(st)
+	}
+
+	// 승인 사이에 서버 권한이 빠지면 거절
+	code, opt = call(t, hs, opTok, "POST", "/api/compose/action/options", jsonBody(map[string]any{"node_id": id, "op": "logs", "project": "blog"}))
+	if code != 200 {
+		t.Fatal(code, opt)
+	}
+	if err := s.db.Tx(func(tx *sqlTx) error { return store.SetAccess(tx, ou.ID, store.RoleOperator, nil, nil) }); err != nil {
+		t.Fatal(err)
+	}
+	pk = opt["publicKey"].(map[string]any)
+	if code, _ := call(t, hs, opTok, "POST", "/api/compose/action", jsonBody(map[string]any{"pending": opt["pending"],
+		"credential": opKey.sign(s, pk["challenge"].(string))})); code == 200 {
+		t.Fatal("권한이 빠진 뒤 실행됨")
+	}
+}

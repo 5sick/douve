@@ -23,6 +23,8 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/5sick/douve/internal/proto"
+
 	"github.com/creack/pty"
 )
 
@@ -67,6 +69,56 @@ type session struct {
 	in        chan []byte   // 입력 대기열 (feed가 PTY에 쓴다)
 	gone      chan struct{} // 세션이 끝남 (feed 정리)
 	dropped   bool          // 대기열이 차서 입력을 버렸다 (기록은 한 번만)
+
+	pmu     sync.Mutex
+	unpause chan struct{} // nil이 아니면 멈춤 (Hub가 브라우저에 다 보내지 못함): 닫으면 다시 읽는다
+}
+
+// pauseMax: Hub가 다시 읽으라고 하지 않아도 이만큼 지나면 다시 읽는다 (Hub가 잊어도 셸이 영영 멈추지 않게).
+var pauseMax = time.Minute
+
+// Pause는 출력 읽기를 멈춘다 (흐름 제어). 브라우저가 느려 Hub에 보낼 출력이 쌓였을 때 Hub가 보낸다.
+// 읽지 않으면 PTY가 차서 출력하던 프로그램이 기다린다 (ssh와 같다).
+func (m *Manager) Pause(sid string) {
+	if s := m.get(sid); s != nil {
+		s.pmu.Lock()
+		if s.unpause == nil {
+			s.unpause = make(chan struct{})
+		}
+		s.pmu.Unlock()
+	}
+}
+
+// Resume은 출력 읽기를 다시 시작한다.
+func (m *Manager) Resume(sid string) {
+	if s := m.get(sid); s != nil {
+		s.resume()
+	}
+}
+
+func (s *session) resume() {
+	s.pmu.Lock()
+	if s.unpause != nil {
+		close(s.unpause)
+		s.unpause = nil
+	}
+	s.pmu.Unlock()
+}
+
+// waitUnpaused: 멈춰 있으면 다시 읽으라고 할 때까지(또는 세션이 끝나거나 pauseMax) 기다린다.
+func (s *session) waitUnpaused() {
+	s.pmu.Lock()
+	ch := s.unpause
+	s.pmu.Unlock()
+	if ch == nil {
+		return
+	}
+	select {
+	case <-ch:
+	case <-s.gone:
+	case <-time.After(pauseMax):
+		s.resume()
+	}
 }
 
 // inputQueue는 PTY로 가는 입력 대기열 크기다 (조각 수, 조각 하나는 64KB까지).
@@ -322,7 +374,7 @@ func loginShell(passwd, name string) string {
 func (m *Manager) Open(sid, name string, member bool, cols, rows int) {
 	fail := func(err error) {
 		m.log.Warn("터미널 열기 실패", "user", name, "err", err)
-		m.emit(map[string]any{"type": "term_exit", "sid": sid, "code": -1, "error": err.Error()})
+		m.emit(proto.Term{Type: proto.TermExit, SID: sid, Code: -1, Error: err.Error()})
 	}
 	if !validSID(sid) {
 		fail(errors.New("잘못된 세션 ID"))
@@ -358,7 +410,7 @@ func (m *Manager) Open(sid, name string, member bool, cols, rows int) {
 	m.sessions[sid] = sess
 	m.mu.Unlock()
 	m.log.Info("터미널 열림", "sid", sid, "user", name)
-	m.emit(map[string]any{"type": "term_opened", "sid": sid})
+	m.emit(proto.Term{Type: proto.TermOpened, SID: sid})
 	sess.in = make(chan []byte, inputQueue)
 	sess.gone = make(chan struct{})
 	go m.feed(sess)
@@ -411,9 +463,10 @@ func (m *Manager) feed(s *session) {
 func (m *Manager) pump(s *session) {
 	buf := make([]byte, readChunk)
 	for {
+		s.waitUnpaused()
 		n, err := s.ptmx.Read(buf)
 		if n > 0 {
-			m.emit(map[string]any{"type": "term_out", "sid": s.id, "data": base64.StdEncoding.EncodeToString(buf[:n])})
+			m.emit(proto.Term{Type: proto.TermOut, SID: s.id, Data: base64.StdEncoding.EncodeToString(buf[:n])})
 		}
 		if err != nil {
 			break
@@ -424,7 +477,7 @@ func (m *Manager) pump(s *session) {
 	delete(m.sessions, s.id)
 	m.mu.Unlock()
 	m.log.Info("터미널 종료", "sid", s.id, "code", code)
-	m.emit(map[string]any{"type": "term_exit", "sid": s.id, "code": code})
+	m.emit(proto.Term{Type: proto.TermExit, SID: s.id, Code: code})
 }
 
 func (m *Manager) get(sid string) *session {
@@ -485,6 +538,7 @@ func (m *Manager) Close(sid string) {
 	}
 	s.closed = true
 	m.mu.Unlock()
+	s.resume() // 멈춘 채 닫히면 남은 출력을 읽어 끝내도록
 	if s.unit != "" {
 		// 유닛째 멈춰야 셸에서 띄운 프로세스까지 정리된다
 		// 끝나기를 기다리지 않는다: 기다리면 Hub 재접속과 Agent 교체가 셸이 끝날 때까지 막힌다 (유닛은 PID1이 정리한다)

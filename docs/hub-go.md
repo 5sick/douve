@@ -39,7 +39,7 @@
 | 모듈 둘: `agent/`(Go), `hub/`(C++) | 저장소 루트에 Go 모듈 하나 (`github.com/5sick/douve`), `cmd/douve-hub`, `cmd/douve-agent`, `internal/…` | 공통 코드를 import로 공유 |
 | 패스키 확인을 Hub(C++)·Agent(Go) 각각 | `internal/webauthn` 하나 (Agent의 `termauth` 확인 코드를 일반화) | 같은 검증 한 벌, 퍼징도 한 곳 |
 | 서명 문장·작업 이름을 양쪽 문자열로 | `internal/actions` 상수·함수 하나 | 고정 값 시험으로 맞출 필요가 없어짐 |
-| Hub↔Agent 메시지를 문자열 키 JSON으로 각자 파싱 | `internal/proto`에 메시지 타입 (양쪽이 같은 struct) + 프로토콜 버전 | 필드 이름이 어긋나는 일 방지, 확장 |
+| Hub↔Agent 메시지를 문자열 키 JSON으로 각자 파싱 | `internal/proto`에 메시지 타입 (양쪽이 같은 struct) + 프로토콜 버전 | 필드 이름이 어긋나는 일 방지, 확장. 12-13 파일 전송·웹 터미널, 12-16 앱·백업·되돌리기·원격 화면·douve ssh·점검·터널·공유기 포트·연결 진단·신뢰 목록까지 옮김(선 위 모양 고정 시험 `proto_test.go`). 접속·상태(challenge·welcome·metrics·inventory·config 등)와 입구 경로표·`expose_req/res`는 아직 map. 프로토콜 버전은 없음 — 새 필드는 없으면 예전처럼 동작하게 더한다 |
 | API 권한을 경로 목록(`apiNeed`)으로 핸들러와 따로 | 라우트를 등록할 때 필요한 역할을 함께 선언 (`route(GET, "/api/nodes", Operator, h)`) | 새 API의 권한 누락·불일치 방지 |
 | 상태를 바꾸는 요청마다 출처·세션·재확인 검사를 손으로 | 미들웨어 (선언: `SameOrigin`, `Reauth`) | 빠뜨리기 어렵게 |
 | CBOR 직접 파싱 | `fxamacker/cbor/v2` (널리 쓰이고 퍼징된 라이브러리) + 크기·깊이 제한 | 직접 짠 파서 제거 |

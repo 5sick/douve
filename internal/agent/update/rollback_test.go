@@ -114,6 +114,30 @@ func TestWatcherRollsBackWhenHubUpButNotConnected(t *testing.T) {
 	}
 }
 
+// 실기 시험 스위치: 값이 확정 전인 판의 해시와 같을 때만 연결을 세지 않는다.
+func TestWatcherTestNoHubEnv(t *testing.T) {
+	f := newFixture(t)
+	t.Setenv(TestNoHubEnv, f.p.SHA256)
+	w := NewWatcher(f.p, f.exe, f.state, opts(true), quietLog)
+	w.SetConnected(true)
+	if got := runWithin(t, w); got != RolledBack {
+		t.Fatal(got)
+	}
+	if f.content(t) != "old" || !f.pendingGone() || !f.isBad(t) {
+		t.Fatal(f.content(t), f.pendingGone(), f.isBad(t))
+	}
+
+	for _, v := range []string{"", "0000", f.p.SHA256 + "x"} { // 다른 판(이전 판 포함)에는 영향 없음
+		g := newFixture(t)
+		t.Setenv(TestNoHubEnv, v)
+		w := NewWatcher(g.p, g.exe, g.state, opts(true), quietLog)
+		w.SetConnected(true)
+		if got := runWithin(t, w); got != Committed {
+			t.Fatalf("%q: %v", v, got)
+		}
+	}
+}
+
 func TestWatcherFlappingConnectionIsNotStable(t *testing.T) {
 	f := newFixture(t)
 	o := opts(true)

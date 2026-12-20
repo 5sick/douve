@@ -7,10 +7,12 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/5sick/douve/internal/actions"
 	"github.com/5sick/douve/internal/hub/cluster"
 	"github.com/5sick/douve/internal/hub/store"
+	"github.com/5sick/douve/internal/proto"
 	"github.com/5sick/douve/internal/termauth"
 )
 
@@ -20,9 +22,9 @@ import (
 //	POST /api/compose/scan            다시 찾기
 //	POST /api/vault/put               값 넣기·바꾸기 (브라우저가 그 서버 보관함 키로 암호화한 것)
 //	POST /api/vault/delete            값 지우기
-//	POST /api/compose/action/options  가져오기·배포·값 보기·Agent 지우기: 서명할 문장 (그 서버가 믿는 내 패스키)
+//	POST /api/compose/action/options  가져오기·배포·다시 시작·최근 로그·값 보기·Agent 지우기: 서명할 문장 (그 서버가 믿는 내 패스키)
 //	POST /api/compose/action          Hub도 서명을 확인하고 Agent에 그대로 넘긴다
-//	GET  /api/compose/action/status   결과 (값 보기는 브라우저 임시 키로 암호화된 값, 한 번만)
+//	GET  /api/compose/action/status   결과 (값 보기는 브라우저 임시 키로 암호화된 값, 값 보기·로그는 한 번만)
 //
 // Hub는 비밀값을 풀 수 없다. 값을 푸는 것은 사람의 패스키 서명을 직접 확인한 Agent뿐이다.
 
@@ -38,6 +40,10 @@ func appAction(op, owner, project, name, epk, to string) string {
 		return actions.Import(actions.AppTarget(owner, project))
 	case "deploy":
 		return actions.Deploy(actions.AppTarget(owner, project))
+	case "restart":
+		return actions.Restart(actions.AppTarget(owner, project))
+	case "logs":
+		return actions.Logs(actions.AppTarget(owner, project))
 	case "uninstall":
 		return actions.Uninstall // 그 서버의 Douve Agent 지우기 (서버 삭제와 함께)
 	}
@@ -46,11 +52,40 @@ func appAction(op, owner, project, name, epk, to string) string {
 
 var appOwnerRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,31}$`) // Agent apps.ValidOwner와 같다
 
-var appMsgType = map[string]string{"import": "app_import", "deploy": "app_deploy", "uninstall": "agent_uninstall",
-	"reveal": "secret_reveal", "copy": "secret_copy"}
+var appMsgType = map[string]string{"import": proto.AppImport, "deploy": proto.AppDeploy, "restart": proto.AppRestart,
+	"logs": proto.AppLogs, "uninstall": proto.Uninstall, "reveal": proto.SecretReveal, "copy": proto.SecretCopy}
 
-var appAuditKind = map[string]string{"import": "app_import", "deploy": "app_deploy", "uninstall": "agent_uninstall",
-	"reveal": "secret_reveal", "copy": "secret_copy"}
+var appAuditKind = map[string]string{"import": "app_import", "deploy": "app_deploy", "restart": "app_restart", "logs": "app_logs",
+	"uninstall": "agent_uninstall", "reveal": "secret_reveal", "copy": "secret_copy"}
+
+// appOperatorOp는 그 서버 권한이 있는 운영자도 할 수 있는 작업이다 (12-13 사용자 결정: 서버 관리자에게도 연다).
+// 패스키 서명·Agent 확인·감사 기록은 관리자와 같다. Agent는 원래 터미널과 같은 권한(그 서버가 허락된 키)으로 확인한다.
+// 가져오기·배포·값 보기·복사·Agent 지우기는 보관함·비밀값을 다루므로 관리자만.
+func appOperatorOp(op string) bool { return op == "restart" || op == "logs" }
+
+// appOpAllowed: 이 사람이 이 서버에서 이 작업을 할 수 있는가
+func appOpAllowed(a store.Access, nodeID int64, op string) bool {
+	return a.Admin() || (appOperatorOp(op) && a.Node(nodeID))
+}
+
+// appOnProject는 앱 하나(프로젝트·계정)를 다루는 작업이다.
+func appOnProject(op string) bool {
+	return op == "import" || op == "deploy" || op == "restart" || op == "logs"
+}
+
+// appLogMax는 Hub가 받아 두는 로그의 최대 크기다 (Agent apps.LogMax와 같다). 끝부분만 남긴다.
+const appLogMax = 64 << 10
+
+func clipTail(s string, n int) (string, bool) {
+	if len(s) <= n {
+		return s, false
+	}
+	i := len(s) - n
+	for i < len(s) && !utf8.RuneStart(s[i]) {
+		i++
+	}
+	return s[i:], true
+}
 
 func clipList(v any, maxItems, maxLen int) []string {
 	out := []string{}
@@ -78,20 +113,20 @@ func (s *Server) boxesFor(nodeID int64) map[string]string {
 	return boxes
 }
 
-func (s *Server) ingestAppDone(nodeID int64, msg obj, _ []byte) any {
-	rid := msg.str("rid")
+func (s *Server) ingestAppDone(nodeID int64, msg *proto.AppDone) any {
+	rid := msg.RID
 	st, found := s.jobs.get(rid)
 	if !found || st["node_id"] != nodeID || st["done"] == true || st["kind"] != "app" {
 		return nil // 이 노드에 보낸 요청이 아니다
 	}
-	ok := msg.boolOr("ok", false)
+	ok := msg.OK
 	op, _ := st["op"].(string)
 	userID, _ := st["user_id"].(int64)
 	project, _ := st["project"].(string) // 계정 앱은 "계정/앱"
 	owner, _ := st["owner"].(string)
 	name, _ := st["name"].(string)
-	errText := store.Clip(msg.str("error"), 300)
-	r := cluster.M(msg["result"])
+	errText := store.Clip(msg.Error, 300)
+	r := cluster.M(msg.Result)
 	result := map[string]any{}
 	now := s.now()
 	switch {
@@ -100,8 +135,8 @@ func (s *Server) ingestAppDone(nodeID int64, msg obj, _ []byte) any {
 		if rep, err := store.FindAppReport(s.db, nodeID); err == nil {
 			pub = rep.VaultPubkey
 		}
-		if pub == "" && store.ValidVaultPubkey(msg.str("vault_pubkey")) {
-			pub = msg.str("vault_pubkey") // 앱 보고보다 먼저 온 경우
+		if pub == "" && store.ValidVaultPubkey(msg.VaultPubkey) {
+			pub = msg.VaultPubkey // 앱 보고보다 먼저 온 경우
 		}
 		names := []string{}
 		for _, sv := range cluster.A(r["secrets"]) {
@@ -120,6 +155,11 @@ func (s *Server) ingestAppDone(nodeID int64, msg obj, _ []byte) any {
 		result["secrets"], result["files"], result["copies"] = names, clipList(r["files"], 20, 300), clipList(r["copies"], 20, 300)
 	case ok && op == "deploy":
 		result["secrets"], result["output"] = clipList(r["secrets"], 200, 64), store.Clip(cluster.S(r["output"]), 1500)
+	case ok && op == "restart":
+		result["output"] = store.Clip(cluster.S(r["output"]), 1500)
+	case ok && op == "logs":
+		out, cut := clipTail(cluster.S(r["output"]), appLogMax)
+		result["output"], result["truncated"] = out, cut || cluster.B(r["truncated"])
 	case ok && op == "copy":
 		to, _ := st["to"].(string)
 		pub := ""
@@ -164,13 +204,14 @@ func (s *Server) ingestAppDone(nodeID int64, msg obj, _ []byte) any {
 }
 
 func (s *Server) appRoutes() {
-	s.onAgent("apps_report", func(nodeID int64, msg obj, _ []byte) any {
-		if err := store.SaveAppReport(s.db, nodeID, msg, s.now()); err != nil {
+	onAgentMsg(s, proto.AppsReport, func(nodeID int64, m *proto.AppReport) any {
+		rep := map[string]any{"apps": m.Apps, "vault_pubkey": m.VaultPubkey, "error": m.Error}
+		if err := store.SaveAppReport(s.db, nodeID, rep, s.now()); err != nil {
 			s.log.Error("앱 보고 저장 실패", "err", err)
 		}
 		return nil
 	})
-	s.onAgent("app_done", s.ingestAppDone)
+	onAgentMsg(s, proto.AppDoneMsg, s.ingestAppDone)
 
 	// `sudo douve-agent deploy <앱>`: 이 서버의 보관함 암호문 (그 서버의 root는 보관함 키를 읽을 수 있으므로
 	// 새로 열리는 권한은 없다 — 기록만 남긴다)
@@ -179,7 +220,10 @@ func (s *Server) appRoutes() {
 		return map[string]any{"ok": true, "boxes": s.boxesFor(n.ID)}
 	}
 
-	s.route("GET /api/compose", Admin, 0, func(w http.ResponseWriter, r *req) {
+	// 앱 목록: 관리자는 모든 서버, 운영자는 허락된 서버의 앱만. 운영자에게는 비밀값(찾은 변수·미리보기·보관함 목록)을
+	// 보내지 않는다 — 상태·서비스·백업 상태와 최근 로그·다시 시작 버튼만 (manage: false)
+	s.route("GET /api/compose", Operator, 0, func(w http.ResponseWriter, r *req) {
+		admin := r.Access.Admin()
 		reports := map[int64]store.AppReport{}
 		list, _ := store.ListAppReports(s.db)
 		for _, rep := range list {
@@ -191,6 +235,9 @@ func (s *Server) appRoutes() {
 		services, _ := store.ListServices(s.db)
 		out := []any{}
 		for _, n := range nodes {
+			if !r.Access.Node(n.ID) {
+				continue
+			}
 			rep, has := reports[n.ID]
 			apps := rep.Apps
 			if !has || apps == nil {
@@ -256,18 +303,34 @@ func (s *Server) appRoutes() {
 					// Agent 보관함 키가 바뀌면(재설치 등) 옛 값은 풀 수 없다
 					"stale": rep.VaultPubkey != "" && sec.Pubkey != rep.VaultPubkey, "used_by": by})
 			}
-			// 앱이 참조하는데 보관함에 없는 이름
+			// 앱이 참조하는데 보관함에 없는 이름 (missing_by: 그 이름을 기다리는 앱 — 값 넣는 창이 서버를 잘못 고르지 않게)
 			missing := []string{}
-			for name := range usedBy {
+			missingBy := map[string]any{}
+			for name, apps := range usedBy {
 				if !have[name] {
 					missing = append(missing, name)
+					by := []string{}
+					for p := range apps {
+						by = append(by, p)
+					}
+					sort.Strings(by)
+					missingBy[name] = by
 				}
 			}
 			sort.Strings(missing)
+			vaultPub := rep.VaultPubkey
+			if !admin {
+				for _, av := range apps {
+					if a := cluster.M(av); a != nil {
+						a["findings"] = []any{}
+					}
+				}
+				secs, missing, missingBy, vaultPub = []any{}, []string{}, map[string]any{}, ""
+			}
 			out = append(out, map[string]any{"id": n.ID, "name": n.Name, "connected": s.connected(n.ID), "apps": apps,
-				"vault_pubkey": rep.VaultPubkey, "error": rep.Error, "at": rep.At, "secrets": secs, "missing": missing})
+				"vault_pubkey": vaultPub, "error": rep.Error, "at": rep.At, "secrets": secs, "missing": missing, "missing_by": missingBy})
 		}
-		writeJSON(w, 200, map[string]any{"nodes": out})
+		writeJSON(w, 200, map[string]any{"nodes": out, "manage": admin})
 	})
 
 	s.route("POST /api/compose/scan", Admin, sameOriginCheck, func(w http.ResponseWriter, r *req) {
@@ -276,7 +339,7 @@ func (s *Server) appRoutes() {
 			writeError(w, 404, "노드를 찾을 수 없습니다")
 			return
 		}
-		if !s.sendAgent(id, map[string]string{"type": "apps_scan"}) {
+		if !s.sendAgent(id, proto.App{Type: proto.AppsScan}) {
 			writeError(w, 409, "서버가 Douve에 접속해 있지 않습니다")
 			return
 		}
@@ -332,7 +395,7 @@ func (s *Server) appRoutes() {
 	})
 
 	// 서명 작업 1) 서명할 문장: 이 서버·이 작업·지금 — 터미널처럼 이 서버가 믿는 내 패스키만
-	s.route("POST /api/compose/action/options", Admin, sameOriginCheck, func(w http.ResponseWriter, r *req) {
+	s.route("POST /api/compose/action/options", Operator, sameOriginCheck, func(w http.ResponseWriter, r *req) {
 		b := body(r)
 		if b == nil {
 			writeError(w, 400, "JSON 본문이 필요합니다")
@@ -340,7 +403,7 @@ func (s *Server) appRoutes() {
 		}
 		op, project, name, epk, owner, to := b.str("op"), b.str("project"), b.str("name"), b.str("epk"), b.str("owner"), b.str("to")
 		n, err := store.FindNode(s.db, b.int("node_id"))
-		if err != nil {
+		if err != nil || !r.Access.Node(n.ID) {
 			writeError(w, 404, "노드를 찾을 수 없습니다")
 			return
 		}
@@ -348,11 +411,15 @@ func (s *Server) appRoutes() {
 			writeError(w, 400, "알 수 없는 작업입니다")
 			return
 		}
-		if (op == "import" || op == "deploy") && !projectRe.MatchString(project) {
+		if !appOpAllowed(r.Access, n.ID, op) {
+			writeError(w, 403, "권한이 없습니다")
+			return
+		}
+		if appOnProject(op) && !projectRe.MatchString(project) {
 			writeError(w, 400, "잘못된 앱 이름")
 			return
 		}
-		if owner != "" && (op != "import" && op != "deploy" || !appOwnerRe.MatchString(owner)) {
+		if owner != "" && (!appOnProject(op) || !appOwnerRe.MatchString(owner)) {
 			writeError(w, 400, "잘못된 계정 이름")
 			return
 		}
@@ -423,12 +490,16 @@ func (s *Server) appRoutes() {
 	})
 
 	// 서명 작업 2) Hub도 서명을 확인하고 Agent에 그대로 넘긴다
-	s.route("POST /api/compose/action", Admin, limitCheck|sameOriginCheck, func(w http.ResponseWriter, r *req) {
+	s.route("POST /api/compose/action", Operator, limitCheck|sameOriginCheck, func(w http.ResponseWriter, r *req) {
 		t := s.takeSigned(w, r, "appact", func(t *ticket) []byte {
 			// 작업 이름은 저장한 값이 아니라 요청 내용에서 다시 만든다
 			return sha256Sum(termauth.ActionStatement(t.NodeID, appAction(t.Op, t.Owner, t.Project, t.Name, t.Epk, t.To), t.TS, t.Nonce))
 		}, "app action")
 		if t == nil {
+			return
+		}
+		if !appOpAllowed(r.Access, t.NodeID, t.Op) { // 승인 사이에 권한이 바뀐 경우
+			writeError(w, 403, "권한이 없습니다")
 			return
 		}
 		n, err := store.FindNode(s.db, t.NodeID)
@@ -437,26 +508,19 @@ func (s *Server) appRoutes() {
 			return
 		}
 		rid := store.RandomToken(12)
-		m := map[string]any{"type": appMsgType[t.Op], "rid": rid, "project": t.Project, "auth": t.Auth}
-		if t.Owner != "" {
-			m["owner"] = t.Owner
-		}
+		m := proto.App{Type: appMsgType[t.Op], RID: rid, Project: t.Project, Owner: t.Owner, Auth: t.Auth}
 		switch t.Op {
 		case "import":
-			keys := t.Keys
-			if keys == nil {
-				keys = []string{}
-			}
-			m["keys"] = keys
+			m.Keys = t.Keys
 		case "deploy":
-			m["boxes"] = s.boxesFor(t.NodeID)
+			m.Boxes = s.boxesFor(t.NodeID)
 		case "reveal":
 			sec, err := store.FindSecretByName(s.db, t.NodeID, t.Name)
 			if err != nil {
 				writeError(w, 404, "값을 찾을 수 없습니다")
 				return
 			}
-			m["name"], m["box"], m["epk"] = t.Name, sec.Box, t.Epk
+			m.Name, m.Box, m.EPK = t.Name, sec.Box, t.Epk
 		case "copy":
 			pairs := actions.DecodeCopyPairs(t.To)
 			boxes := map[string]string{}
@@ -470,7 +534,7 @@ func (s *Server) appRoutes() {
 				boxes[pr[0]] = sec.Box
 				list = append(list, pr)
 			}
-			m["pairs"], m["boxes"] = list, boxes
+			m.Pairs, m.Boxes = list, boxes
 		}
 		s.jobs.put(rid, map[string]any{"kind": "app", "node_id": t.NodeID, "user_id": r.Session.UserID, "op": t.Op,
 			"project": actions.AppTarget(t.Owner, t.Project), "owner": t.Owner, "name": t.Name, "to": t.To, "done": false})
@@ -488,7 +552,7 @@ func (s *Server) appRoutes() {
 		writeJSON(w, 200, map[string]any{"rid": rid})
 	})
 
-	s.route("GET /api/compose/action/status", Admin, 0, func(w http.ResponseWriter, r *req) {
+	s.route("GET /api/compose/action/status", Operator, 0, func(w http.ResponseWriter, r *req) { // 요청한 사람의 결과만 (jobs.view)
 		v, found := s.jobs.view(r.URL.Query().Get("rid"), r.Session.UserID)
 		if !found || v["kind"] != "app" {
 			writeError(w, 404, "요청을 찾을 수 없습니다")

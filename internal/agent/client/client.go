@@ -183,6 +183,8 @@ type Handlers struct {
 	Routes func(raw []byte)
 	// EdgeConns는 입구로 열려 있는 사용자 연결 수다 (메트릭의 Agent 자기 상태에 넣는다).
 	EdgeConns func() int
+	// EdgeStats는 입구 상태·자원이다 (입구 역할인 서버만, 따로 도는 입구의 자원 포함).
+	EdgeStats func() *collect.EdgeStats
 	// Connected는 인증이 끝난 연결로 Hub에 보낼 함수를 준다. 끊기면 Disconnected.
 	Connected    func(send func(v any) error)
 	Disconnected func()
@@ -345,6 +347,9 @@ func session(ctx context.Context, cfg *config.Config, key ed25519.PrivateKey, h 
 			}
 			if h.EdgeConns != nil && m.Agent != nil {
 				m.Agent.EdgeConns = h.EdgeConns()
+			}
+			if h.EdgeStats != nil && m.Agent != nil {
+				m.Agent.Edge = h.EdgeStats()
 			}
 			if err := writeJSON(sessCtx, c, m); err != nil {
 				return err

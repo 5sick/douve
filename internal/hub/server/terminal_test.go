@@ -335,3 +335,164 @@ func TestTerminalCwdRelay(t *testing.T) {
 		t.Fatal(m)
 	}
 }
+
+// 녹화 이름 나누기: 서버·계정·세션 ID 모두에 '-'가 들어갈 수 있다.
+func TestRecNameParts(t *testing.T) {
+	for _, c := range []struct {
+		name    string
+		meta    recMeta
+		hasMeta bool
+		want    string
+	}{
+		// 녹화 정보가 있으면 그것대로 (서버 이름에도 '-')
+		{"20261213-073412-web-1-ubuntu-nm54-NWaLXPtMaD2.cast", recMeta{SID: "nm54-NWaLXPtMaD2", NodeName: "web-1", Account: "ubuntu"}, true,
+			"20261213 073412 web-1 ubuntu nm54-NWaLXPtMaD2"},
+		{"20261213-073412-web-ubuntu-biyXZ-5X8quPQI0N.cast", recMeta{SID: "biyXZ-5X8quPQI0N", NodeName: "Web", Account: "ubuntu"}, true,
+			"20261213 073412 web ubuntu biyXZ-5X8quPQI0N"},
+		// 정보가 없으면 세션 ID 16글자
+		{"20261213-073412-web-ubuntu-nm54-NWaLXPtMaD2.cast", recMeta{}, false, "20261213 073412 web ubuntu nm54-NWaLXPtMaD2"},
+		{"20261213-073412-web-ubuntu-abc_defGHIJ012345.cast", recMeta{}, false, "20261213 073412 web ubuntu abc_defGHIJ012345"},
+		// 정보가 이름과 맞지 않으면 이름만으로
+		{"20261213-073412-web-ubuntu-nm54-NWaLXPtMaD2.cast", recMeta{SID: "other"}, true, "20261213 073412 web ubuntu nm54-NWaLXPtMaD2"},
+		// 예전 이름 (세션 ID 길이가 다름)
+		{"20260101-000000-web-ubuntu-oldsession01.cast", recMeta{}, false, "20260101 000000 web ubuntu oldsession01"},
+	} {
+		got := recNameParts(c.name, c.meta, c.hasMeta)
+		if strings.Join(got, " ") != c.want {
+			t.Errorf("%s: %v, 기대 %s", c.name, got, c.want)
+		}
+	}
+	if recNameParts("../x.cast", recMeta{}, false) != nil || recNameParts("20261213-073412-web.cast", recMeta{}, false) != nil {
+		t.Error("이상한 이름을 받음")
+	}
+}
+
+func TestTermTail(t *testing.T) {
+	var tail []byte
+	var all []byte
+	for i := 0; i < 5000; i++ {
+		chunk := []byte(strings.Repeat(string(rune('a'+i%26)), 1+i%300))
+		tail = appendTail(tail, chunk)
+		all = append(all, chunk...)
+		if len(tail) > 2*termTailMax {
+			t.Fatalf("끝부분이 너무 큼 %d", len(tail))
+		}
+		want := all
+		if len(want) > termTailMax {
+			want = want[len(want)-termTailMax:]
+		}
+		if string(lastTail(tail)) != string(want) {
+			t.Fatalf("%d번째: 끝부분이 다름", i)
+		}
+	}
+}
+
+// 느린 브라우저(읽지 않음)로 가는 터미널 출력이 같은 서버의 다른 터미널을 막지 않고, Agent에 멈춤·재개를 알린다.
+func TestTerminalSlowBrowser(t *testing.T) {
+	for _, oldAgent := range []bool{false, true} {
+		t.Run(map[bool]string{false: "흐름제어", true: "예전Agent"}[oldAgent], func(t *testing.T) {
+			s, hs := testServer(t)
+			s.cfg.DatabasePath = filepath.Join(t.TempDir(), "hub.db")
+			if oldAgent { // 예전 Agent는 term_pause를 모른다: 줄이 넘치면 그 브라우저만 끊는다
+				old := termQueueMax
+				termQueueMax = 4 << 20
+				t.Cleanup(func() { termQueueMax = old })
+			}
+			tok := loginAs(t, s, "op@example.com", store.RoleAdmin)
+			u, _ := store.FindUserByEmail(s.db, "op@example.com")
+			nodeID, nodeKey := enroll(t, s, "web")
+			agent := dial(t, hs)
+			agent.auth(nodeID, nodeKey, "")
+			waitFor(t, func() bool { return s.connected(nodeID) })
+			slow, sidA, resume := openTerm(t, s, hs.URL, tok, nodeID, u.ID, agent)
+			fast, sidB, _ := openTerm(t, s, hs.URL, tok, nodeID, u.ID, agent)
+
+			ctl := make(chan map[string]any, 100)
+			go func() {
+				for {
+					m, _ := agent.readAny()
+					if m == nil {
+						return
+					}
+					if ty, _ := m["type"].(string); strings.HasPrefix(ty, "term_") {
+						ctl <- m
+					}
+				}
+			}()
+			chunk := base64.StdEncoding.EncodeToString([]byte(strings.Repeat("x", 64<<10)))
+			sent := 0
+			for paused := false; !paused; {
+				if sent > 64<<20 {
+					t.Fatal("term_pause가 오지 않음")
+				}
+				agent.send(map[string]any{"type": "term_out", "sid": sidA, "data": chunk})
+				sent += 64 << 10
+				if oldAgent { // 멈추지 않는 Agent: 소켓 버퍼 + 줄 한도를 넘을 때까지 계속 보낸다
+					paused = sent > 24<<20
+					continue
+				}
+				select {
+				case m := <-ctl:
+					if m["type"] != "term_pause" || m["sid"] != sidA {
+						t.Fatal(m)
+					}
+					paused = true
+				default:
+				}
+			}
+			// 같은 서버의 다른 터미널은 바로 받는다
+			start := time.Now()
+			out(agent, sidB, "ping")
+			if readOut(t, fast, 4) != "ping" || time.Since(start) > time.Second {
+				t.Fatal("다른 터미널이 기다림", time.Since(start))
+			}
+			if oldAgent {
+				// 넘친 브라우저는 끊기고, 세션은 남아 다시 붙을 수 있다
+				waitFor(t, func() bool {
+					s.terms.mu.Lock()
+					ts := s.terms.sessions[sidA]
+					s.terms.mu.Unlock()
+					ts.mu.Lock()
+					defer ts.mu.Unlock()
+					return ts.browser == nil
+				})
+				re := dialTerm(t, s, hs.URL, tok, "sid="+sidA+"&resume="+resume+"&from=0")
+				if m, _ := re.readAny(); m["t"] != "resumed" {
+					t.Fatal(m)
+				}
+				return
+			}
+			// 느린 브라우저가 다 읽으면 재개
+			got := len(readOut(t, slow, sent))
+			if got != sent {
+				t.Fatal(got, sent)
+			}
+			select {
+			case m := <-ctl:
+				if m["type"] != "term_resume" || m["sid"] != sidA {
+					t.Fatal(m)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("term_resume가 오지 않음")
+			}
+			// 다시 멈춘 채 끊기면(다시 붙기를 기다림) 재개한다
+			for paused := false; !paused; {
+				agent.send(map[string]any{"type": "term_out", "sid": sidA, "data": chunk})
+				select {
+				case m := <-ctl:
+					paused = m["type"] == "term_pause"
+				default:
+				}
+			}
+			slow.c.CloseNow()
+			select {
+			case m := <-ctl:
+				if m["type"] != "term_resume" {
+					t.Fatal(m)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("끊긴 뒤 term_resume가 오지 않음")
+			}
+		})
+	}
+}

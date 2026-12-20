@@ -19,7 +19,6 @@
  "취소했습니다": "Cancelled",
  "systemd가 필요합니다": "systemd is required",
  "지원하지 않는 CPU: %s": "Unsupported CPU: %s",
- "이미 Douve가 설치되어 있습니다 (/etc/douve/hub.json). 업그레이드는 웹 설정 또는 install-hub를 쓰세요": "Douve is already installed (/etc/douve/hub.json). To upgrade, use the web settings or install-hub",
  " — Tailscale 먼저 설치 필요": " — install Tailscale first",
  "Tailscale이 없거나 실행 중이 아닙니다.\n  설치: curl -fsSL https://tailscale.com/install.sh | sh && sudo tailscale up\n  그다음 다시 실행하세요": "Tailscale isn't installed or isn't running.\n  Install: curl -fsSL https://tailscale.com/install.sh | sh && sudo tailscale up\n  Then run this again",
  "Tailscale에 로그인되어 있지 않습니다: sudo tailscale up": "Tailscale isn't logged in: sudo tailscale up",
@@ -164,5 +163,10 @@
  "사용: douve-agent backup-open [--key 복구키파일] <사본.dbk> | tar xz": "usage: douve-agent backup-open [--key recovery-key-file] <copy.dbk> | tar xz",
  "서버 id·백업 이름을 알 수 없습니다. --node·--name을 주세요": "Cannot tell the server id and backup name. Pass --node and --name",
  "출력은 파일이나 tar로 보내세요 (예: … > 사본.tar.gz 또는 … | tar xz)": "Send the output to a file or tar (e.g. … > copy.tar.gz or … | tar xz)",
- "복구 키 파일 형식 오류: %s": "Invalid recovery key file: %s"
+ "복구 키 파일 형식 오류: %s": "Invalid recovery key file: %s",
+ "이 서버에는 이미 Douve Hub가 있습니다 (/etc/douve/hub.json). 새로 설치하지 않고 최신 릴리스로 갱신합니다.": "Douve Hub is already installed on this server (/etc/douve/hub.json). Updating it to the latest release instead of installing again.",
+ "패키지(.deb)로 설치한 Hub입니다. 릴리스의 새 .deb로 갱신하세요: sudo apt install ./douve-hub_<판>_<arch>.deb": "This Hub was installed from the package (.deb). Update it with the release's new .deb: sudo apt install ./douve-hub_<version>_<arch>.deb",
+ "/usr/local/bin/douve-hub가 없습니다. 설정(/etc/douve/hub.json)만 남아 있다면 지우고 다시 설치하세요": "/usr/local/bin/douve-hub is missing. If only the config (/etc/douve/hub.json) is left, remove it and install again",
+ "Hub 갱신 (douve-hub update)": "Update the Hub (douve-hub update)",
+ "Hub 갱신이 끝나지 않았습니다 (위 메시지 참고)": "The Hub update did not finish (see the messages above)"
 }

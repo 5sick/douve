@@ -16,6 +16,7 @@
 <script src="/static/icons.js" defer></script>
 <script src="/static/app.js" defer></script>
 <script src="/static/ui.js" defer></script>
+<script src="/static/commands.js" defer></script>
 <script src="/static/apps.js" defer></script>
 </head>
 <body data-page="apps" data-shell="apps">
@@ -34,9 +35,11 @@
 
   <div id="apps" class="stack"></div>
 
+  <div id="vault-section" class="stack">
   <div class="row app-section-head"><h2>보관함</h2></div>
   <p class="meta">값은 그 서버만 풀 수 있게 암호화되어 있습니다. compose 파일에는 douve:이름으로 씁니다.</p>
   <div id="vault" class="stack"></div>
+  </div>
   </div>
 
   <div id="app-view" hidden>
@@ -48,14 +51,17 @@
       </div>
     </header>
     <section class="stack">
-      <h2>상태</h2>
+      <div class="row app-section-head"><h2>상태</h2><div class="row">
+        <button type="button" id="app-logs" class="small icon-link btn" title="최근 로그 보기 (패스키 승인)" aria-label="최근 로그 보기"></button>
+        <button type="button" id="app-restart" class="small icon-link btn" title="앱 다시 시작 (패스키 승인)" aria-label="앱 다시 시작"></button>
+      </div></div>
       <div id="app-state" class="card stack"></div>
     </section>
     <section class="stack">
       <div class="row app-section-head"><h2>서비스</h2><a id="app-add-address" class="btn small icon-link" title="서비스 추가" aria-label="서비스 추가"></a></div>
       <div id="app-addresses" class="card stack"></div>
     </section>
-    <section class="stack">
+    <section class="stack" id="app-secrets-section">
       <h2>비밀값</h2>
       <div id="app-secrets" class="card stack"></div>
     </section>
@@ -65,7 +71,7 @@
     </section>
     <section class="stack">
       <div class="row app-section-head"><h2>서버에서 직접</h2><a id="app-terminal" class="btn small icon-link" target="_blank" rel="noopener" title="터미널 열기" aria-label="터미널 열기"></a></div>
-      <p class="meta">로그·재시작은 그 서버 터미널에서 합니다. Douve는 로그를 Hub로 가져오지 않습니다.</p>
+      <p class="meta">계속 따라가며 보는 로그나 다른 명령은 그 서버 터미널에서 합니다.</p>
       <div id="app-commands" class="card stack"></div>
     </section>
   </div>
@@ -81,6 +87,7 @@
         <datalist id="secret-suggest"></datalist>
       </label>
       <div id="secret-suggest-chips" class="chips"></div>
+      <div id="secret-where" class="meta" aria-live="polite" hidden></div>
       <label class="field">값
         <textarea id="secret-value" rows="2" autocomplete="off" spellcheck="false" required></textarea>
       </label>
@@ -109,6 +116,18 @@
       <div class="row">
         <button type="button" id="reveal-copy">복사</button>
         <button type="button" class="primary" id="reveal-close">닫기</button>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog id="logs-dialog">
+    <div class="stack">
+      <h2 id="logs-title" data-no-i18n></h2>
+      <div class="meta" id="logs-meta"></div>
+      <pre id="logs-output" class="cmd log-view" data-no-i18n></pre>
+      <div class="row">
+        <button type="button" id="logs-copy">복사</button>
+        <button type="button" class="primary" id="logs-close">닫기</button>
       </div>
     </div>
   </dialog>

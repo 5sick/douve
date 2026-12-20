@@ -64,6 +64,7 @@ type Server struct {
 	files fileRelay  // 파일 전송 세션
 	jobs  jobBook    // Agent에 보낸 서명된 작업의 결과
 	reach reachState // 연결 진단
+	diag  diagBook   // 서비스 길 점검 (마지막 결과)
 	bk    backupBook // 앱·서버 데이터 백업 진행 중인 실행
 	rel   struct {   // Agent 배포 파일 변화 (checkRelease)
 		mu            sync.Mutex

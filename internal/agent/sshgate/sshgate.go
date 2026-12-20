@@ -113,7 +113,7 @@ func Prepare(parent, account, publicKey string, notAfter time.Time, hostKey stri
 		s.Cleanup()
 		return nil, err
 	}
-	if err := writeFile(s.ConfigPath, sshdConfig(account, s.KeyPath, hostKey, usePAM)); err != nil {
+	if err := writeFile(s.ConfigPath, sshdConfig(account, s.KeyPath, hostKey, usePAM, "")); err != nil {
 		s.Cleanup()
 		return nil, err
 	}
@@ -138,7 +138,8 @@ func authorizedKeyLine(publicKey string, notAfter time.Time) string {
 
 // sshdConfig는 서버의 sshd 설정을 읽지 않는 독립된 설정이다 (`sshd -f`는 기본 설정 파일을 대신한다).
 // sftp는 배포판마다 경로가 달라 internal-sftp를 쓴다.
-func sshdConfig(account, keyPath, hostKey string, usePAM bool) string {
+// listen이 비어 있지 않으면 그 주소에서 듣는 데몬 설정이다 (SELinux 서버, tcp.go). 비어 있으면 sshd -i용.
+func sshdConfig(account, keyPath, hostKey string, usePAM bool, listen string) string {
 	// root가 아닌 Agent(개발·시험)는 PAM을 쓸 수 없고, 임시 폴더가 /tmp 아래일 수 있어 경로 권한 검사를 끈다
 	// (authorized_keys는 Agent가 방금 만든 것이다). root는 /run 아래 유닛 폴더라 검사를 통과한다.
 	pam, strict := "no", "no"
@@ -170,6 +171,10 @@ func sshdConfig(account, keyPath, hostKey string, usePAM bool) string {
 		"PermitTunnel no",
 		"PidFile none",
 		"Subsystem sftp internal-sftp",
+	}
+	if listen != "" {
+		// 접속은 Agent의 연결 하나뿐이다. 인증 전 연결을 하나 넘게 받을 이유가 없다
+		lines = append(lines, "ListenAddress "+listen, "MaxStartups 1")
 	}
 	return strings.Join(lines, "\n") + "\n"
 }

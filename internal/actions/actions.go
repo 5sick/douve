@@ -31,6 +31,12 @@ func Import(project string) string { return "app-import:" + project }
 // Deploy는 보관함 값을 채워 compose 앱 배포하기다.
 func Deploy(project string) string { return "app-deploy:" + project }
 
+// Restart는 앱 다시 시작하기다 (compose restart · Quadlet 유닛 restart). 설정·비밀값은 바꾸지 않는다.
+func Restart(project string) string { return "app-restart:" + project }
+
+// Logs는 앱의 최근 로그 읽기다. 로그에 비밀값이 섞일 수 있어 사람의 서명을 받는다 (Hub 혼자서는 못 읽게).
+func Logs(project string) string { return "app-logs:" + project }
+
 // Reveal은 보관함 값 보기다. epk는 결과를 받을 브라우저 임시 공개키 (지문으로 묶어 Hub가 바꿔치지 못하게).
 func Reveal(name, epk string) string { return "secret-reveal:" + name + ":" + KeyHash(epk) }
 

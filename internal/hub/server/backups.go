@@ -9,6 +9,7 @@ import (
 
 	"github.com/5sick/douve/internal/hub/cluster"
 	"github.com/5sick/douve/internal/hub/store"
+	"github.com/5sick/douve/internal/proto"
 	"github.com/5sick/douve/internal/vault"
 )
 
@@ -116,11 +117,9 @@ func (s *Server) startBackup(j store.BackupJob, trigger string, userID *int64) (
 	s.bk.mu.Lock()
 	s.bk.runs[rid] = &backupRun{runID: runID, jobID: j.ID, src: j.NodeID, target: j.TargetID, name: j.Name, started: now, last: now}
 	s.bk.mu.Unlock()
-	job := map[string]any{"name": j.Name, "project": j.Spec.Project, "services": j.Spec.Services, "paths": j.Spec.Paths}
-	if j.Spec.Owner != "" {
-		job["owner"] = j.Spec.Owner
-	}
-	if !s.sendAgent(j.NodeID, map[string]any{"type": "backup_make", "rid": rid, "job": job}) {
+	job, _ := json.Marshal(map[string]any{"name": j.Name, "project": j.Spec.Project, "services": j.Spec.Services, "paths": j.Spec.Paths,
+		"owner": j.Spec.Owner}) // internal/agent/backup.Job
+	if !s.sendAgent(j.NodeID, proto.Backup{Type: proto.BackupMake, RID: rid, Job: job}) {
 		s.failBackup(rid, "서버가 Douve에 접속해 있지 않습니다")
 		return "", "서버가 Douve에 접속해 있지 않습니다"
 	}
@@ -137,7 +136,7 @@ func (s *Server) failBackup(rid, why string) {
 		return
 	}
 	_, _ = store.FinishBackupRun(s.db, r.runID, false, "", why, s.now())
-	abort := map[string]any{"type": "backup_abort", "rid": rid}
+	abort := proto.Backup{Type: proto.BackupAbort, RID: rid}
 	s.sendAgent(r.src, abort)
 	s.sendAgent(r.target, abort)
 	s.log.Warn("백업 실패", "job", r.name, "err", why)
@@ -145,8 +144,7 @@ func (s *Server) failBackup(rid, why string) {
 }
 
 // backupFrom: 이 rid의 보내는 쪽(src) 또는 받는 쪽 노드가 보낸 것만
-func (s *Server) backupFrom(nodeID int64, msg obj, src bool) (string, *backupRun) {
-	rid := msg.str("rid")
+func (s *Server) backupFrom(nodeID int64, rid string, src bool) (string, *backupRun) {
 	r := s.bk.get(rid)
 	if r == nil || src && r.src != nodeID || !src && r.target != nodeID {
 		return "", nil
@@ -310,36 +308,35 @@ func (s *Server) backupRoutes() {
 		return nil
 	})
 	// 앱 서버: 사본을 만들었다 (또는 실패)
-	s.onAgent("backup_made", func(nodeID int64, msg obj, _ []byte) any {
-		rid, r := s.backupFrom(nodeID, msg, true)
+	onAgentMsg(s, proto.BackupMade, func(nodeID int64, msg *proto.BackupResult) any {
+		rid, r := s.backupFrom(nodeID, msg.RID, true)
 		if r == nil {
 			return nil
 		}
-		if !msg.boolOr("ok", false) {
-			s.failBackup(rid, store.Clip(msg.str("error"), 300))
+		if !msg.OK {
+			s.failBackup(rid, store.Clip(msg.Error, 300))
 			return nil
 		}
 		s.bk.mu.Lock()
 		r.made = true
-		r.created, r.mac = msg.int("created"), store.Clip(msg.str("mac"), 128)
+		r.created, r.mac = msg.Created, store.Clip(msg.MAC, 128)
 		s.bk.mu.Unlock()
-		_ = store.MarkBackupMade(s.db, r.runID, msg.int("size"), msg.int("files"), msg.int("bytes"), msg.boolOr("recovery_key", false))
+		_ = store.MarkBackupMade(s.db, r.runID, msg.Size, msg.Files, msg.Bytes, msg.RecoveryKey)
 		return nil
 	})
 	// 앱 서버 → 받는 노드: 조각 (Hub는 내용을 보지 않고 넘긴다)
-	s.onAgent("backup_data", func(nodeID int64, msg obj, _ []byte) any {
-		rid, r := s.backupFrom(nodeID, msg, true)
+	onAgentMsg(s, proto.BackupData, func(nodeID int64, msg *proto.Backup) any {
+		rid, r := s.backupFrom(nodeID, msg.RID, true)
 		if r == nil {
 			return nil
 		}
-		fwd := map[string]any{"type": "backup_store", "rid": rid, "src_node": r.src, "name": r.name, "seq": msg.int("seq"),
-			"data": msg.str("data"), "last": msg.boolOr("last", false)}
-		if msg.boolOr("last", false) {
-			fwd["size"], fwd["sha256"] = msg.int("size"), msg.str("sha256")
+		fwd := proto.Backup{Type: proto.BackupStore, RID: rid, SrcNode: r.src, Name: r.name, Seq: msg.Seq, Data: msg.Data, Last: msg.Last}
+		if msg.Last {
+			fwd.Size, fwd.SHA256 = msg.Size, msg.SHA256
 			s.bk.mu.Lock()
-			fwd["created"], fwd["mac"] = r.created, r.mac
+			fwd.Created, fwd.MAC = r.created, r.mac
 			if r.pin != "" {
-				fwd["reason"], fwd["pin"], fwd["keep_until"] = "pre-restore", r.pin, s.now()+restorePin
+				fwd.Reason, fwd.Pin, fwd.KeepUntil = "pre-restore", r.pin, s.now()+restorePin
 			}
 			s.bk.mu.Unlock()
 		}
@@ -348,32 +345,32 @@ func (s *Server) backupRoutes() {
 		}
 		return nil
 	})
-	s.onAgent("backup_sent", func(nodeID int64, msg obj, _ []byte) any {
-		if rid, r := s.backupFrom(nodeID, msg, true); r != nil && !msg.boolOr("ok", true) {
+	s.onAgent(proto.BackupSent, func(nodeID int64, msg obj, _ []byte) any { // ok가 없으면 성공으로 본다 (struct로는 없음과 false를 가를 수 없다)
+		if rid, r := s.backupFrom(nodeID, msg.str("rid"), true); r != nil && !msg.boolOr("ok", true) {
 			s.failBackup(rid, store.Clip(msg.str("error"), 300))
 		}
 		return nil
 	})
 	// 받는 노드 → 앱 서버: 받았다
-	s.onAgent("backup_ack", func(nodeID int64, msg obj, _ []byte) any {
-		if rid, r := s.backupFrom(nodeID, msg, false); r != nil {
-			s.sendAgent(r.src, map[string]any{"type": "backup_ack", "rid": rid, "seq": msg.int("seq")})
+	onAgentMsg(s, proto.BackupAck, func(nodeID int64, msg *proto.Backup) any {
+		if rid, r := s.backupFrom(nodeID, msg.RID, false); r != nil {
+			s.sendAgent(r.src, proto.Backup{Type: proto.BackupAck, RID: rid, Seq: msg.Seq})
 		}
 		return nil
 	})
-	s.onAgent("backup_stored", func(nodeID int64, msg obj, _ []byte) any {
-		rid, r := s.backupFrom(nodeID, msg, false)
+	onAgentMsg(s, proto.BackupStored, func(nodeID int64, msg *proto.BackupResult) any {
+		rid, r := s.backupFrom(nodeID, msg.RID, false)
 		if r == nil {
 			return nil
 		}
-		if !msg.boolOr("ok", false) {
-			s.failBackup(rid, "맡길 노드: "+store.Clip(msg.str("error"), 280))
+		if !msg.OK {
+			s.failBackup(rid, "맡길 노드: "+store.Clip(msg.Error, 280))
 			return nil
 		}
 		s.bk.take(rid)
-		_, _ = store.FinishBackupRun(s.db, r.runID, true, msg.str("name"), "", s.now())
-		s.log.Info("백업 완료", "job", r.name, "size", msg.int("size"), "pruned", msg.int("pruned"))
-		s.sendAgent(r.target, map[string]string{"type": "backup_scan"}) // 맡은 사본 목록 새로
+		_, _ = store.FinishBackupRun(s.db, r.runID, true, msg.Name, "", s.now())
+		s.log.Info("백업 완료", "job", r.name, "size", msg.Size, "pruned", msg.Pruned)
+		s.sendAgent(r.target, proto.Backup{Type: proto.BackupScan}) // 맡은 사본 목록 새로
 		s.safetyBackupDone(rid, true, "")
 		return nil
 	})
@@ -463,7 +460,7 @@ func (s *Server) backupRoutes() {
 	})
 
 	s.route("POST /api/backups/scan", Admin, sameOriginCheck, func(w http.ResponseWriter, r *req) {
-		if !s.sendAgent(body(r).int("node_id"), map[string]string{"type": "backup_scan"}) {
+		if !s.sendAgent(body(r).int("node_id"), proto.Backup{Type: proto.BackupScan}) {
 			writeError(w, 409, "서버가 Douve에 접속해 있지 않습니다")
 			return
 		}

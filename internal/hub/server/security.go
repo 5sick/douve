@@ -4,9 +4,11 @@ import (
 	"database/sql"
 	"encoding/json"
 	"net/http"
+	"strings"
 
 	"github.com/5sick/douve/internal/hub/cluster"
 	"github.com/5sick/douve/internal/hub/store"
+	"github.com/5sick/douve/internal/proto"
 )
 
 // 보안 감시 API: 열린 이슈·최근 사건, "확인함"·"문제 없음" 처리, 무시 해제.
@@ -43,7 +45,8 @@ func (s *Server) ingestSecurity(nodeID int64, msg obj, _ []byte) any {
 		if len(notes) > 1 {
 			text = "🛡️ [" + n.Name + "] 보안 이슈 " + itoa(int64(len(notes))) + "건"
 			for i := 0; i < len(notes) && i < 10; i++ {
-				text += "\n• " + notes[i]
+				first, _, _ := strings.Cut(notes[i], "\n") // 여러 건이면 요약만 (할 일은 화면에)
+				text += "\n• " + first
 			}
 		}
 		s.notify(text + "\n확인: " + s.cfg.PublicURL + "/security")
@@ -52,7 +55,7 @@ func (s *Server) ingestSecurity(nodeID int64, msg obj, _ []byte) any {
 }
 
 func (s *Server) securityRoutes() {
-	s.onAgent("security", s.ingestSecurity)
+	s.onAgent(proto.Security, s.ingestSecurity)
 
 	s.route("GET /api/security", Admin, 0, func(w http.ResponseWriter, r *req) {
 		nodes, _ := store.ListNodes(s.db)
@@ -78,7 +81,7 @@ func (s *Server) securityRoutes() {
 				}
 				issues = append(issues, map[string]any{"fingerprint": fp, "node": names[node], "node_id": node, "kind": kind, "severity": sev,
 					"summary": sum, "first_seen": first, "last_seen": last, "count": count, "status": status,
-					"acked_at": at, "acked_by": by})
+					"acked_at": at, "acked_by": by, "todo": store.SecurityTodo(kind, sev, fp)})
 			}
 			rows.Close()
 		}

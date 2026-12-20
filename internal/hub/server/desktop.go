@@ -24,6 +24,7 @@ import (
 
 	"github.com/5sick/douve/internal/actions"
 	"github.com/5sick/douve/internal/hub/store"
+	"github.com/5sick/douve/internal/proto"
 	"github.com/5sick/douve/internal/termauth"
 )
 
@@ -81,17 +82,17 @@ func (d *deskState) count(nodeID int64) int {
 }
 
 // deskFromAgent: desk_ready {sid, warning} / desk_error {sid, error}
-func (s *Server) deskFromAgent(nodeID int64, msg obj, _ []byte) any {
+func (s *Server) deskFromAgent(nodeID int64, msg *proto.Desk) any {
 	s.desk.mu.Lock()
-	ch := s.desk.waits[msg.str("sid")]
-	delete(s.desk.waits, msg.str("sid"))
+	ch := s.desk.waits[msg.SID]
+	delete(s.desk.waits, msg.SID)
 	s.desk.mu.Unlock()
 	if ch == nil {
 		return nil
 	}
-	r := deskReply{Warning: store.Clip(msg.str("warning"), 300)}
-	if msg.str("type") != "desk_ready" {
-		r.Error = store.Clip(msg.str("error"), 300)
+	r := deskReply{Warning: store.Clip(msg.Warning, 300)}
+	if msg.Type != proto.DeskReady {
+		r.Error = store.Clip(msg.Error, 300)
 		if r.Error == "" {
 			r.Error = "서버가 화면을 준비하지 못했습니다"
 		}
@@ -147,7 +148,8 @@ func (s *Server) deskTarget(w http.ResponseWriter, r *req, b obj) (store.Node, s
 }
 
 func (s *Server) desktopRoutes() {
-	s.onAgent("desk_", s.deskFromAgent)
+	onAgentMsg(s, proto.DeskReady, s.deskFromAgent)
+	onAgentMsg(s, proto.DeskError, s.deskFromAgent)
 	s.onDisconnect = append(s.onDisconnect, func(nodeID int64) { // 제어 연결이 끊기면 그 서버의 화면 접속도 끊는다
 		s.desk.mu.Lock()
 		for _, c := range s.desk.active {
@@ -205,8 +207,8 @@ func (s *Server) desktopRoutes() {
 		t.SID = store.RandomToken(12)
 		ch := s.desk.wait(t.SID)
 		defer s.desk.forget(t.SID)
-		if !s.sendAgent(t.NodeID, map[string]any{"type": "desk_prepare", "sid": t.SID, "user": t.User, "auth": t.Auth,
-			"geometry": strconv.Itoa(t.Cols) + "x" + strconv.Itoa(t.Rows)}) {
+		if !s.sendAgent(t.NodeID, proto.Desk{Type: proto.DeskPrepare, SID: t.SID, User: t.User, Auth: t.Auth,
+			Geometry: strconv.Itoa(t.Cols) + "x" + strconv.Itoa(t.Rows)}) {
 			writeError(w, 409, "서버가 Douve에 접속해 있지 않습니다")
 			return
 		}
@@ -248,7 +250,7 @@ func (s *Server) desktopRoutes() {
 			}
 		}
 		s.desk.mu.Unlock()
-		if !s.sendAgent(n.ID, map[string]any{"type": "desk_stop", "user": user}) {
+		if !s.sendAgent(n.ID, proto.Desk{Type: proto.DeskStop, User: user}) {
 			writeError(w, 409, "서버가 Douve에 접속해 있지 않습니다")
 			return
 		}
@@ -280,7 +282,7 @@ func (s *Server) desktopWS(w http.ResponseWriter, r *http.Request) {
 	token, sw := s.newStream(t.NodeID)
 	defer close(sw.done)
 	defer s.dropStream(token)
-	if !s.sendAgent(t.NodeID, map[string]any{"type": "desk_connect", "sid": t.SID, "stream": token}) {
+	if !s.sendAgent(t.NodeID, proto.Desk{Type: proto.DeskConnect, SID: t.SID, Stream: token}) {
 		deskReject(c, "서버가 Douve에 접속해 있지 않습니다")
 		return
 	}

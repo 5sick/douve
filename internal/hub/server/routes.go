@@ -37,6 +37,8 @@ func (s *Server) routes() {
 	s.securityRoutes()
 	s.checkupRoutes()
 	s.reachRoutes()
+	s.diagnoseRoutes()
+	s.accessRoutes()
 	s.appRoutes()
 	s.backupRoutes()
 	s.agentReleaseRoutes()
@@ -93,7 +95,7 @@ func (s *Server) pageRoutes() {
 	s.mux.Handle("GET /terminal", page("terminal.html", true))
 	s.mux.Handle("GET /terminals", page("terminals.html", false))
 	s.mux.Handle("GET /desktop", page("desktop.html", false))
-	for _, f := range []string{"apps.js", "backups.js", "terminal.js", "xterm.js", "xterm.css", "addon-fit.js", "qrcode.js",
+	for _, f := range []string{"apps.js", "commands.js", "backups.js", "terminal.js", "xterm.js", "xterm.css", "addon-fit.js", "qrcode.js",
 		"ui.js", "servers.js", "node.js", "services.js", "settings.js", "security.js", "home.js", "app.js", "style.css", "icons.js", "i18n.js", "theme.js", "view.js", "terminals.js", "recordings.js", "novnc.js", "desktop.js", "people.js", "access.js"} {
 		s.mux.Handle("GET /static/"+f, page(f, false))
 	}

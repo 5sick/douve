@@ -17,6 +17,9 @@ function issueRow(i) {
     el('div', {}, [el('span', { class: `tag sev-${i.severity}`, text: SEV[i.severity] || i.severity }), el('strong', { text: ` ${i.summary}` })]),
     el('span', { class: 'meta', text: i.node }),
   ]);
+  // 무엇을 하면 되는지 먼저 (열려 있는 이슈만)
+  const todo = i.todo && i.status === 'open'
+    ? el('div', { class: 'todo' }, [el('strong', { text: '할 일: ' }), el('span', { text: i.todo })]) : '';
   const meta = el('div', { class: 'meta', text: `${i.count}회 · 처음 ${fmtTime(i.first_seen)} · 마지막 ${fmtTime(i.last_seen)}${i.status !== 'open' ? ` · ${STATUS[i.status]}${i.acked_by ? ` (${i.acked_by})` : ''}` : ''}` });
   const actions = el('div', { class: 'row end' });
   if (i.status === 'open') {
@@ -36,7 +39,7 @@ function issueRow(i) {
   const hint = i.status !== 'ignored' && i.count >= 5
     ? el('div', { class: 'meta hint', text: '자주 반복되는 일입니다. 정상 작업(예: 정기 점검)이라면 "문제 없음 · 앞으로 무시"를 누르세요.' })
     : '';
-  return el('li', {}, [head, meta, hint, actions]);
+  return el('li', {}, [head, todo, meta, hint, actions]);
 }
 
 async function loadSecurity() {
